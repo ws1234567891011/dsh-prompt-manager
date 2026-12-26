@@ -1,0 +1,36 @@
+.dpm-find { font-size: 13px; overflow-wrap: anywhere; }
+.dpm-find summary { padding: 6px 9px; cursor: pointer; border-radius: 8px; font-weight: 550; }
+.dpm-find summary:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
+.dpm-find summary::marker { color: var(--muted); }
+.dpm-find-scope { margin-bottom: 6px; }
+.dpm-find-scope > summary { color: var(--brand); font-weight: 500; }
+.dpm-root .dpm-find .dpm-search input[type=search] { padding-inline-start: 9px; }
+.dpm-find-options, .dpm-find-skipped, .dpm-find-results { overflow-y: auto; max-height: 172px; }
+.dpm-find-options { margin: 5px 0; }
+.dpm-find-options label {
+  display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center;
+  gap: 1px 7px; padding: 6px 9px; border-radius: 8px; cursor: pointer;
+}
+.dpm-root .dpm-find-options input { margin: 0; accent-color: var(--brand); }
+.dpm-root .dpm-find-scope button { padding: 5px 9px; font-size: 12px; color: var(--brand); }
+.dpm-root .dpm-find .dpm-project-options button { min-height: 30px; padding: 4px 12px; background: var(--accent); border-radius: 8px; }
+.dpm-root .dpm-find p { font-size: 12px; padding-block: 3px; }
+.dpm-root .dpm-find .dpm-find-hint { font-size: 11px; }
+.dpm-find .dpm-loading { padding: 5px 9px; }
+.dpm-find .dpm-loading progress { min-width: 0; }
+.dpm-root .dpm-find .dpm-find-warning { color: var(--warn); }
+.dpm-find-results { max-height: clamp(200px, 42vh, 480px); margin-top: 6px; }
+.dpm-find-results details + details { margin-top: 5px; border-top: 1px solid var(--border); }
+.dpm-find-file { margin: 0 0 6px 9px; border-left: 1px solid var(--line); padding-left: 4px; }
+.dpm-find-file > bdi { display: block; padding: 3px 6px; font-size: 11px; color: var(--muted); }
+.dpm-root .dpm-find-file .dpm-row { display: block; padding: 6px; }
+.dpm-find-file .dpm-row small { display: block; color: var(--brand); font-variant-numeric: tabular-nums; }
+.dpm-find-file .dpm-row > span { font: 12px/1.6 var(--mono); white-space: pre-wrap; tab-size: 4; }
+.dpm-find-file mark { color: var(--ink); background: color-mix(in srgb, var(--brand) 25%, transparent); border-radius: 3px; }
+@media (hover: hover) {
+  .dpm-find summary:hover, .dpm-find-options label:hover { background: var(--soft); }
+  .dpm-root .dpm-find button:not(:disabled):hover { background: var(--soft); }
+}
+@media (pointer: coarse) {
+  .dpm-root .dpm-find button, .dpm-find summary { min-height: 42px; }
+}

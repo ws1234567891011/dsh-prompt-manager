@@ -1,6 +1,7 @@
 import React from 'react'
 import { compare, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
 import { visibleGroups } from './navigation.js'
+import { ProjectSearch } from './ProjectSearch.jsx'
 import { MAX_RULES } from '../lib/shared.js'
 import { draftKey, MAX_DRAFTS } from './drafts.js'
 
@@ -102,7 +103,7 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, drafts, resume, retryProject }) {
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, drafts, resume, retryProject, call, onHit }) {
   const rules = ruleDraft.rules
   const selected = doc.kind === 'rules' ? doc.selected : null
   return <nav className="dpm-library" aria-label={t('title')}>
@@ -129,6 +130,7 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, d
     <section className="dpm-group"><h3>{t('global')}</h3>
       <FileRows t={t} files={listing.files.filter(file => file.scope === 'global')} selected={doc.file?.id} selectFile={selectFile}/>
     </section>
+    <ProjectSearch {...{ t, listing, call, onHit }}/>
     <Projects {...{ t, listing, selectFile, drafts, retryProject }} selected={doc.file?.id}/>
   </nav>
 }

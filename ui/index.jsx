@@ -7,6 +7,7 @@ import { commitDraft, singleFlight } from './save.js'
 import { createDrafts, guardDrafts, positionKey, restoreIssue, viaEntry } from './drafts.js'
 import { Merge } from './Merge.jsx'
 import { applyGroups, fetchBatch, projectBatches, sharedBy } from './navigation.js'
+import { locateHit } from './find.js'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -44,6 +45,7 @@ function Page({ t, useSessions, call, memory }) {
   const sequence = useRef(0)
   const registry = useRef(0)
   const editor = useRef(null)
+  const jump = useRef(null)
   const shelf = memory.shelf
   const dirty = changed(doc)
   const isRule = doc?.kind === 'rules'
@@ -61,6 +63,19 @@ function Page({ t, useSessions, call, memory }) {
       area.scrollTop = pos?.top ?? 0
     }
   }, [cursor, mode, inEditor, shelf, doc?.editing])
+
+  useLayoutEffect(() => {
+    if (!jump.current || busy) return
+    const { target, start, end } = jump.current
+    jump.current = null
+    const area = editor.current?.querySelector('#dpm-text')
+    if (doc !== target || !area || mode !== 'edit') return
+    area.focus()
+    area.setSelectionRange(start, end)
+    const line = area.value.slice(0, start).match(/\n/g)?.length ?? 0
+    area.scrollTop = Math.max(0, line * parseFloat(getComputedStyle(area).lineHeight) - area.clientHeight / 3)
+    shelf.remember(doc, area)
+  }, [busy, doc, mode, shelf])
 
   // A late response from the previous session must never become the new editing target.
   async function run(task, accept, status = 'loading') {
@@ -156,15 +171,22 @@ function Page({ t, useSessions, call, memory }) {
       setError(restoreIssue(draft, value))
     })
   }
-  function selectFile(file) {
-    if (file.id === doc.file?.id) { setMode('edit'); setInEditor(true); return }
+  function selectFile(file, search) {
+    if (!search && file.id === doc.file?.id) { setMode('edit'); setInEditor(true); return }
     if (file.status === 'unavailable') { setError(file.reason || 'IO_ERROR'); return }
     read(file, value => {
+      if (value.id !== file.id || value.workspaceId !== file.workspaceId || value.path !== file.path) throw { code: 'INVALID_FILE' }
       setListing(current => updateFileStatus(current, value))
       const draft = shelf.get({ file: value })
       const next = draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId)
       show(next)
-      if (draft) setError(restoreIssue(next, value))
+      const stale = draft && restoreIssue(next, value)
+      if (stale) setError(stale)
+      if (!search) return
+      const pos = locateHit(file, next.text, search.query, search.caseSensitive)
+      if (!pos) { if (!stale) setError('hitGone'); return }
+      jump.current = { target: next, ...pos }
+      if (file.version !== value.version || next.text !== value.text) setNotice('hitMoved')
     })
   }
   function read(file, accept) {
@@ -289,7 +311,8 @@ function Page({ t, useSessions, call, memory }) {
         <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing(current => ({ ...current, suggestion: null })))}>{t('dismiss')}</Button>
       </div>}
       {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
-        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, resume, retryProject }} drafts={shelf.entries}/>
+        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, resume, retryProject, call }} drafts={shelf.entries}
+          onHit={(hit, query, caseSensitive) => selectFile(hit, { query, caseSensitive })}/>
         <article className="dpm-editor" ref={editor} onSelect={e => shelf.remember(doc, e.target)}
           onScrollCapture={e => shelf.remember(doc, e.target)}>
           <div className="dpm-line dpm-meta">

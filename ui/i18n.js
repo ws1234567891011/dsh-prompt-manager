@@ -1,10 +1,14 @@
 import { mergeLabels } from './merge.js'
+import { findLabels } from './find.js'
 
 // Keep the two locales together so label changes cannot leave an untranslated branch.
 const labels = {
   sessionEntry: ['当前会话入口', 'Session only'],
   sessionBound: ['此入口绑定当前会话。如需跨会话编辑，请在项目加载完成后从登记项目重新选取文件，草稿会保留。', 'This entry is tied to the session. For access across sessions, reopen it from the registered project once loaded. The draft is kept.'],
   ...mergeLabels,
+  ...findLabels,
+  hitGone: ['文件或草稿已变更，无法确定原匹配位置，请重新搜索。', 'The file or draft changed and the match is no longer clear. Search again.'],
+  hitMoved: ['内容与检索时不同，已在当前文本中重新定位。', 'The content has changed. The match was located again in the current text.'],
   nav: ['提示词', 'Prompts'], title: ['提示词管理', 'Prompt manager'],
   rules: ['系统规则', 'System rules'], global: ['全局文件', 'Global files'], project: ['当前项目', 'Current project'],
   refresh: ['刷新', 'Refresh'], retry: ['重试', 'Retry'], loading: ['正在读取…', 'Loading…'], saving: ['正在保存…', 'Saving…'],

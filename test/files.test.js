@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { createFileService } from '../lib/files.js'
+import { searchEndpoints } from '../lib/search.js'
 
 const MiB = 1024 * 1024
 
@@ -384,6 +385,26 @@ test('06 读取中途取消会终止保存，写入前检查 signal', async t =>
   await assert.rejects(service.save('s', file.id, saved.version, 'new', undefined, ac.signal), { code: 'CANCELLED' })
   assert.equal(state.guards.length, 1)
   assert.equal(await readFile(file.path, 'utf8'), 'old')
+})
+
+test('26–30 检索使用已登记项目的真实候选、保留原始字节预算并拒绝变大的文件', async t => {
+  const { service, repo, ctx } = await projectsFixture(t)
+  const path = join(repo, 'AGENTS.md')
+  const text = '\uFEFFa\r\n🔎Test'
+  await writeFile(path, text)
+  let reads = 0
+  ctx.fs.readBytes = async (target, signal, budget) => {
+    assert.equal(target.displayPath, path); assert.equal(budget, Buffer.byteLength(text)); reads++
+    assert.equal(signal.aborted, false); return readFile(path)
+  }
+  const api = searchEndpoints(service)
+  const page = await api.searchNext(await api.searchStart({ workspaceIds: ['root', 's'], query: 'test' }))
+  assert.equal(page.done, true); assert.equal(page.hits.length, 1); assert.equal(page.stats.duplicates, 1)
+  const hit = page.hits[0]
+  assert.equal(hit.line, 2); assert.equal(hit.column, 3); assert.equal(hit.workspaceId, 'root')
+  await writeFile(path, text + 'x')
+  await assert.rejects(service.read(null, hit.id, hit.workspaceId, undefined, Buffer.byteLength(text)), { code: 'STALE_VERSION' })
+  assert.equal(reads, 1)
 })
 
 test('保存后逐字节复核：混合换行的空行和首位 U+FEFF 正文不会丢失', async t => {

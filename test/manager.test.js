@@ -93,6 +93,7 @@ test('所有项目只面向所有者页面，跨项目接口不接受任意路�
       assert.ok((await call(name, input)).ok)
     }
   }
+  for (const args of seen.slice(1)) assert.ok(args.pop() instanceof AbortSignal)
   assert.deepEqual(seen, ['list', [null, id, workspaceId], [null, id, 'v2', 'draft', workspaceId], [null, id, 'v2', 'draft', workspaceId]])
   await assert.rejects(run({ action: 'read_file', ...target }), { code: 'INVALID_REQUEST' })
   assert.equal((await call('previewFile', { sessionId, ...edit })).error.code, 'INVALID_REQUEST')
@@ -192,6 +193,25 @@ test('工具与页面共用只读和提案检查，建议按会话隔离，不�
   await assert.rejects(tool.execute({ action: 'list' }, {}), { code: 'ACCESS_DENIED' })
   ctx.get = () => ({ resolve: () => ({ mode: 'read-only' }) })
   await assert.rejects(run({ action: 'list' }), { code: 'ACCESS_DENIED' })
+})
+
+test('09 查阅过程中被撤销或替换的建议不会返回', async () => {
+  const { run, call, files } = setup()
+  const proposal = await run({ action: 'propose_file', id: file.id, version: file.version, text: 'draft' })
+  const query = { sessionId, token: proposal.token }
+  files.read = async () => { await run({ action: 'propose_rules', ...full }); return file }
+  assert.equal((await call('suggestion', query)).error.code, 'STALE_PROPOSAL')
+})
+
+test('10 工具读分页不会产生不完整的代理对', async () => {
+  const { run, call } = setup()
+  const text = 'a'.repeat(7999) + '😀b'
+  await call('saveRules', { revision: 0, rules: [{ ...one, text }] })
+  const args = { action: 'read_rule', id: one.id }
+  const first = await run(args)
+  assert.equal(first.nextOffset, 7999)
+  assert.equal(first.text + (await run({ ...args, offset: first.nextOffset })).text, text)
+  await assert.rejects(run({ ...args, offset: 8000 }), { code: 'INVALID_REQUEST' })
 })
 
 test('慢预览不得覆盖较新的建议，已忽略的建议也不能被迟到请求恢复', async () => {

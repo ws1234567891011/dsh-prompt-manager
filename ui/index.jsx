@@ -3,6 +3,7 @@ import { CHANNEL, ruleProblem } from '../lib/shared.js'
 import { againstLatest, changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
+import { commitDraft, singleFlight } from './save.js'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -180,19 +181,21 @@ function Page({ t, useSessions, call, memory }) {
     if (confirmed !== true && destructive(doc)) {
       return confirm(isRule ? t('revokeAll') : t('clearConfirm', { path: doc.file.path }), t(saveLabel), () => save(true))
     }
-    run(async () => {
-      const value = await call(isRule ? 'saveRules' : fileEndpoint('save', doc.file), payload(doc))
+    setChecked(null)
+    memory.save(() => run(async () => {
+      const result = await commitDraft(doc, sessionId, call)
       if (memory.draft === doc) memory.draft = null
       if (doc.proposal) await call('dismiss', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
-      return value
-    }, value => {
+      return result
+    }, ({ value, verified }) => {
       const suggestion = doc.proposal === listing.suggestion?.token ? null : listing.suggestion
       if (isRule) {
         setListing({ ...listing, ...value, suggestion }); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
       } else {
         setListing({ ...updateFileStatus(listing, value), suggestion }); show(fileDoc(value, sessionId)); setNotice('savedFile')
       }
-    }, 'saving')
+      if (verified) setNotice('verifiedSave')
+    }, 'saving'))
   }
   function switchTab(tab) {
     if (tab === 'diff' && !latest && !conflict && dirty && !problem && !issue) { check(); return }
@@ -268,7 +271,7 @@ function Page({ t, useSessions, call, memory }) {
 
 export const inject = ['slots', 'locale', 'connection']
 export function apply(ctx) {
-  const memory = { draft: null }
+  const memory = { draft: null, save: singleFlight() }
   ctx.effect(() => {
     const guard = event => {
       if (!memory.draft) return

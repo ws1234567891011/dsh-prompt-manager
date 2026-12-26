@@ -375,6 +375,17 @@ test('03/05 创建空文件是变更，重复保存与等价换行不写磁盘',
   assert.equal(state.guards.length, 2)
 })
 
+test('06 读取中途取消会终止保存，写入前检查 signal', async t => {
+  const { service, ctx, state } = await fixture(t)
+  const file = (await service.list('s')).files[2]
+  const saved = await service.save('s', file.id, null, 'old')
+  const ac = new AbortController()
+  ctx.fs.readBytes = async (_, signal) => { assert.equal(signal, ac.signal); ac.abort(); return Buffer.from('old') }
+  await assert.rejects(service.save('s', file.id, saved.version, 'new', undefined, ac.signal), { code: 'CANCELLED' })
+  assert.equal(state.guards.length, 1)
+  assert.equal(await readFile(file.path, 'utf8'), 'old')
+})
+
 test('保存后逐字节复核：混合换行的空行和首位 U+FEFF 正文不会丢失', async t => {
   const { service } = await fixture(t)
   const { id, path } = (await service.list('s')).files[2]

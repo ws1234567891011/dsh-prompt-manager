@@ -42,6 +42,8 @@ const labels = {
   create: ['开始创建', 'Start creating'], missingNote: ['这个位置还没有指令文件。编辑后点击「创建文件」才会写入磁盘。', 'No file exists here yet. Nothing is written until you choose Create file.'],
   check: ['检查更改', 'Review changes'], apply: ['保存并应用', 'Save and apply'], save: ['保存文件', 'Save file'], createFile: ['创建文件', 'Create file'],
   savedRules: ['已保存系统规则。', 'System rules saved.'], savedFile: ['已写入文件。当前会话可能尚未刷新。', 'File saved. The current session may not have refreshed yet.'],
+  verifiedSave: ['保存响应中断；重新读取后已确认内容一致。', 'Save interrupted. A fresh read confirmed the intended content.'],
+  UNKNOWN_SAVE: ['无法确认保存结果。草稿已保留，请重新检查；不会自动重试。', 'Save not confirmed. Your draft has been kept. Review again; no automatic retries.'],
   noChanges: ['没有文本变化', 'No text changes'], emptyFile: ['将创建一个空文件。', 'This will create an empty file.'], clearFile: ['将清空此文件的全部内容。', 'This will clear the entire file.'],
   before: ['已保存', 'Saved'], after: ['当前草稿', 'Draft'], latest: ['最新版本', 'Latest version'], newline: ['末尾无换行', 'No final newline'],
   fullComparison: ['改动较多，展示两个完整版本。', 'Large changes: showing both full versions.'],

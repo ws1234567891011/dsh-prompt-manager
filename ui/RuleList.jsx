@@ -1,15 +1,12 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MAX_ACTIVE_BYTES, MAX_RULES, MAX_TOTAL_BYTES } from '../lib/shared.js'
 import { duplicateRule, filterRules, previewBulk, selectedRuleIds } from './bulk.js'
+import { openDialog } from './review.js'
 import style from './bulk.css'
 
 function BulkReview({ t, review, total, cancel, confirm }) {
   const ref = useRef(null)
-  useLayoutEffect(() => {
-    const dialog = ref.current
-    dialog.showModal()
-    return () => dialog.close()
-  }, [])
+  useLayoutEffect(() => openDialog(ref.current), [])
   const { before, after, totalBytes, enabled, changes, count, problem } = review
   const title = t(enabled ? 'bulkEnableTitle' : 'bulkDisableTitle')
   return <dialog className="dpm-confirm dpm-bulk-review" ref={ref} aria-label={title} onCancel={cancel}
@@ -87,7 +84,7 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange }) {
   function copy(id) {
     const result = duplicateRule(rulesDoc, id, t('bulkCopySuffix'))
     if (result.problem) { setProblem(result.problem); return }
-    if (onChange(result.doc)) filter()
+    if (onChange(result.doc)) setChecked(new Set())
   }
   return <section className="dpm-group dpm-rules">
     <style>{style}</style>
@@ -141,7 +138,7 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange }) {
     {filtering && !visible.length && <p>{t('bulkEmpty')}</p>}
     {filtering && <button type="button" className="dpm-row" onClick={() => filter()}>{t('bulkReset')}</button>}
     {full && <p>{t('RULE_LIMIT')}</p>}
-    <button type="button" className="dpm-row dpm-add" disabled={full} onClick={() => { if (add()) filter() }}>
+    <button type="button" className="dpm-row dpm-add" disabled={full} onClick={() => { if (add()) setChecked(new Set()) }}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
         <path d="M5 12h14M12 5v14"/></svg>{t('newRule')}</button>
     <button type="button" className="dpm-row" onClick={() => select(selected ?? rules[0]?.id, 'preview')}>

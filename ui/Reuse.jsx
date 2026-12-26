@@ -1,7 +1,8 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button } from './components.jsx'
+import { openDialog } from './review.js'
 import { createReuseReader, reuseChange, reuseDifference, reuseGroups, reusePages, reusePlan,
-  reuseTargetIssue, sameFile, undoReuse } from './reuse.js'
+  reuseTargetIssue, sameFile, sourceKey, undoReuse } from './reuse.js'
 import style from './reuse.css'
 
 function TextPages({ text, label, t }) {
@@ -62,11 +63,7 @@ function Comparison({ target, source, t }) {
 
 function ConfirmReplace({ target, source, t, close, accept }) {
   const dialog = useRef(null)
-  useLayoutEffect(() => {
-    const node = dialog.current
-    node.showModal()
-    return () => node.close()
-  }, [])
+  useLayoutEffect(() => openDialog(dialog.current), [])
   return <dialog className="dpm-confirm" ref={dialog} aria-label={t('reuseReplace')} onCancel={close}>
     <p>{t('reuseQuestion')}</p>
     <p>{t('reuseSource')}<bdi dir="ltr">{source}</bdi></p>
@@ -84,8 +81,6 @@ export function Reuse(props) {
   const key = JSON.stringify([sessionId, doc.sessionId, file.workspaceId, file.id, file.path, file.version])
   return <ReuseEditor key={key} {...props}/>
 }
-
-import { sourceKey } from './reuse.js'
 
 function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
   const groups = useMemo(() => reuseGroups(listing, sessionId), [listing, sessionId])

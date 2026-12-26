@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
-import { CHANNEL, ruleProblem } from '../lib/shared.js'
+import { CHANNEL } from '../lib/shared.js'
 import { changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, targetIssue, updateFileStatus } from './model.js'
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
@@ -10,6 +10,7 @@ import { applyGroups, fetchBatch, projectBatches, sharedBy } from './navigation.
 import { locateHit } from './find.js'
 import { Reuse } from './Reuse.jsx'
 import { Insights } from './Insights.jsx'
+import { focusFirst, listTargets, openDialog, reviewProblem, reviewShortcut } from './review.js'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -18,11 +19,7 @@ const errorCode = error => Object.hasOwn(dictionary.en, error?.code) ? error.cod
 
 function Confirm({ question, close, t }) {
   const ref = useRef(null)
-  useLayoutEffect(() => {
-    const dialog = ref.current
-    dialog.showModal()
-    return () => dialog.close()
-  }, [])
+  useLayoutEffect(() => openDialog(ref.current, question.trigger), [question])
   return <dialog ref={ref} className={'dpm-confirm' + (question.preview ? ' dpm-review' : '')} aria-labelledby="dpm-question" onCancel={close}>
     <p id="dpm-question">{question.message}</p>
     {question.preview && <Difference t={t} doc={question.preview}/>}
@@ -47,16 +44,23 @@ function Page({ t, useSessions, call, memory }) {
   const sequence = useRef(0)
   const registry = useRef(0)
   const editor = useRef(null)
+  const returning = useRef(false)
+  const [validation, setValidation] = useState(null)
   const jump = useRef(null)
   const shelf = memory.shelf
   const dirty = changed(doc)
   const isRule = doc?.kind === 'rules'
   const issue = targetIssue(doc, listing, sessionId)
-  const problem = isRule && dirty ? ruleProblem(doc.rules) : null
+  const invalid = validation?.doc === doc && validation?.code === error ? validation?.field : null
   const conflict = conflictCodes.includes(error) && dirty
   const enabled = isRule && doc.rules.filter(rule => rule.enabled).length
 
   const cursor = positionKey(doc)
+  useLayoutEffect(() => {
+    if (busy || inEditor || !returning.current) return
+    returning.current = false
+    focusFirst(editor.current?.parentElement?.querySelector('.dpm-library'), listTargets(doc?.kind))
+  }, [busy, inEditor, doc?.kind])
   useLayoutEffect(() => {
     const area = editor.current?.querySelector('#dpm-text')
     const pos = shelf.positions.get(cursor)
@@ -65,6 +69,10 @@ function Page({ t, useSessions, call, memory }) {
       area.scrollTop = pos?.top ?? 0
     }
   }, [cursor, mode, inEditor, shelf, doc?.editing])
+
+  useLayoutEffect(() => {
+    if (!busy && inEditor && invalid && mode === 'edit') focusFirst(editor.current, [`#dpm-${invalid}`])
+  }, [validation, invalid, busy, inEditor, mode])
 
   useLayoutEffect(() => {
     if (!jump.current || busy) return
@@ -83,7 +91,7 @@ function Page({ t, useSessions, call, memory }) {
   async function run(task, accept, status = 'loading') {
     const ticket = ++sequence.current
     if (mode === 'reuse') setMode('edit')
-    setBusy(status); setNotice(null); setError(null)
+    setBusy(status); setNotice(null); setError(null); setValidation(null)
     try {
       const result = await task()
       if (ticket === sequence.current) accept(result)
@@ -97,7 +105,7 @@ function Page({ t, useSessions, call, memory }) {
   function show(next, tab = 'edit', focus = true) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
     const paused = shelf.paused(next)
-    setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null)
+    setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null); setValidation(null)
     setLatest(paused?.latest ?? null); setError(null); setNotice(null)
     return true
   }
@@ -135,17 +143,17 @@ function Page({ t, useSessions, call, memory }) {
   }
 
   useLayoutEffect(() => {
-    setQuestion(null); setListing(null); setDoc(null)
+    setQuestion(null); setListing(null); setDoc(null); returning.current = false
     void load()
     return () => { sequence.current++; registry.current++ }
   }, [sessionId])
 
   function confirm(message, label, action, safe = false) {
-    setQuestion({ message, label, action, safe })
+    setQuestion({ message, label, action, safe, trigger: question?.trigger ?? document.activeElement })
   }
   function update(next) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
-    setDoc(next); setChecked(null); setLatest(null); setNotice(null)
+    setDoc(next); setChecked(null); setLatest(null); setNotice(null); setValidation(null)
     if (!conflict) setError(null)
     return true
   }
@@ -214,16 +222,18 @@ function Page({ t, useSessions, call, memory }) {
 
   function check() {
     if (!dirty || busy || issue || conflict || latest) return
+    const problem = reviewProblem(doc)
     if (problem) {
-      const invalid = doc.rules.find(rule => ruleProblem([rule]))
-      if (invalid) select(invalid.id)
-      setError(problem); return
+      const next = isRule ? { ...doc, selected: problem.id } : doc
+      show(next)
+      setValidation({ ...problem, doc: next }); setError(problem.code); return
     }
     // Never authorize a save from a different draft, including after a stale comparison.
     run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc)), preview => {
       const next = reviewed(doc, preview)
       shelf.track(next); setDoc(next); setChecked(preview.change === 'unchanged' ? null : next)
       setLatest(null); setMode('diff'); setInEditor(true)
+      if (preview.change !== 'unchanged') setNotice('reviewReady')
     }, 'working')
   }
   function compareLatest() {
@@ -242,6 +252,7 @@ function Page({ t, useSessions, call, memory }) {
     return call('dismiss', { sessionId, token: suggestion.token })
   }
   function reviewSuggestion() {
+    const trigger = document.activeElement
     run(async () => {
       const fresh = await call('list', { sessionId })
       const proposal = await call('suggestion', { sessionId, token: listing.suggestion.token })
@@ -257,13 +268,13 @@ function Page({ t, useSessions, call, memory }) {
         if (previous) shelf.finish(previous)
         setListing(current => ({ ...current, ...fresh })); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
       }
-      setQuestion({ message: t('reviewTarget', { target }), preview: next, safe: true,
+      setQuestion({ message: t('reviewTarget', { target }), preview: next, safe: true, trigger,
         label: t(previous ? 'replaceDraft' : 'useProposal'),
         action: () => previous ? confirm(t('discardQ'), t('replaceDraft'), accept) : accept() })
     })
   }
   function save(confirmed = false) {
-    if (!dirty || latest || problem || busy || checked !== doc || issue) return
+    if (!dirty || latest || conflict || busy || checked !== doc || issue) return
     if (confirmed !== true && destructive(doc)) {
       return confirm(isRule ? t('revokeAll') : t('clearConfirm', { path: doc.file.path }), t(saveLabel), () => save(true))
     }
@@ -285,7 +296,7 @@ function Page({ t, useSessions, call, memory }) {
   }
   function switchTab(tab) {
     if (tab === 'reuse') setChecked(null)
-    if (tab === 'diff' && !latest && !conflict && dirty && !problem && !issue) { check(); return }
+    if (tab === 'diff' && !latest && !conflict && dirty && !issue) { check(); return }
     setMode(tab)
   }
   const submit = mode === 'diff' && checked === doc && !conflict && !latest ? save : check
@@ -294,25 +305,21 @@ function Page({ t, useSessions, call, memory }) {
   const shared = React.useMemo(() => sharedBy(listing, doc?.file), [listing, doc?.file])
   const showProposal = listing?.suggestion && listing.suggestion.token !== doc?.proposal
 
-  return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => {
-    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-      event.preventDefault()
-      if (!event.repeat && !question && !latest && !conflict && doc && inEditor && mode !== 'reuse') submit()
-    }
-  }}>
+  return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => reviewShortcut(event,
+    question || latest || conflict || busy || !doc || mode === 'reuse' || !editor.current?.contains(event.target), check)}>
     <style>{style}</style>
     <div className="dpm-page">
       <header className="dpm-line dpm-head" data-window-drag="">
         {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => {
           if (mode === 'reuse') setMode('edit')
-          setInEditor(false)
+          returning.current = true; setInEditor(false)
         }}>{t('back')}</Button>}
         <h1>{t('title')}</h1><span className="dpm-flex"/>
         {dirty && <span className="dpm-dirty" title={t('draftNote')}>{t('dirty')}</span>}
         <Button icon="refresh" disabled={!!busy} onClick={() => load()}>{t(listing ? 'refresh' : 'retry')}</Button>
       </header>
       {busy && <div role="status" className="dpm-loading"><progress aria-label={t(busy)}/>{t(busy)}</div>}
-      {error && <div role="alert" className="dpm-message error">{t(error)}
+      {error && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{t(error)}
         {conflict && !issue && !latest && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
       </div>}
       {notice && <div role="status" className="dpm-message ok">{t(notice)}</div>}
@@ -344,8 +351,8 @@ function Page({ t, useSessions, call, memory }) {
             : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update }} onClose={() => setMode('edit')}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>
             : mode === 'preview' ? <PromptPreview t={t} rules={doc.rules}/>
-            : isRule ? <RuleEditor {...{ t, doc, update, add, confirm }}/>
-            : <FileEditor {...{ t, doc, update }}/>}
+            : isRule ? <RuleEditor {...{ t, doc, update, add, confirm, invalid }}/>
+            : <FileEditor {...{ t, doc, update, invalid }}/>}
           {mode !== 'reuse' && <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
             {!latest && <p>{t(isRule ? 'rulesNote' : 'fileNote')}</p>}
@@ -359,7 +366,8 @@ function Page({ t, useSessions, call, memory }) {
                 }}>{t('cancel')}</Button>
               </> : <>
                 {dirty && <Button onClick={discard}>{t('discard')}</Button>}
-                <Button variant="primary" disabled={!dirty || !!issue || conflict} onClick={submit}>
+                <Button variant="primary" title={t('reviewShortcut')} aria-keyshortcuts={submit === check ? 'Control+s Meta+s' : undefined}
+                  disabled={!dirty || !!issue || conflict} onClick={submit}>
                   {t(submit === save ? saveLabel : 'check')}
                 </Button>
               </>}
@@ -368,7 +376,7 @@ function Page({ t, useSessions, call, memory }) {
         </article>
       </fieldset>}
     </div>
-    {question && <Confirm t={t} question={question} close={() => setQuestion(null)}/>}
+    {question && <Confirm key={question.preview ? 'review' : 'decision'} t={t} question={question} close={() => setQuestion(null)}/>}
   </div>
 }
 

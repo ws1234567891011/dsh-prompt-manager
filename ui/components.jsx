@@ -1,5 +1,6 @@
 import React from 'react'
-import { compare, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
+import { leaf, move, projectGroups, ruleChanges, summary } from './model.js'
+import { TextDifference } from './TextDifference.jsx'
 import { visibleGroups } from './navigation.js'
 import { ProjectSearch } from './ProjectSearch.jsx'
 import { RuleList } from './RuleList.jsx'
@@ -35,7 +36,7 @@ function FileRows({ files, group, t, selected, selectFile }) {
       {nested && file.directory !== files[i - 1]?.directory &&
         <div className="dpm-folder" title={file.directory}><Icon name="folder" size={14}/>
           <span>{relative || leaf(file.directory)}</span></div>}
-      <button type="button" className="dpm-row" title={file.path + (file.reason ? ' · ' + t(file.reason) : '')}
+      <button type="button" className="dpm-row dpm-file-row" title={file.path + (file.reason ? ' · ' + t(file.reason) : '')}
         aria-pressed={selected === file.id} onClick={() => selectFile(file)}>
         <Icon name="file"/><span className="dpm-name">{group ? '' : leaf(file.directory) + '/'}{file.name}</span>
         <small className={file.status}>{t(file.status)}</small>
@@ -107,7 +108,7 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, e
   return <nav className="dpm-library" aria-label={t('title')}>
     {!!drafts.size && <section className="dpm-group">
       <h3>{t('dirty')}<span>{drafts.size} / {MAX_DRAFTS}</span></h3>
-      {Array.from(drafts, ([key, draft]) => <button type="button" key={key} className="dpm-row"
+      {Array.from(drafts, ([key, draft]) => <button type="button" key={key} className="dpm-row dpm-draft-row"
         aria-pressed={key === draftKey(doc)} title={draft.file?.path ?? t('rules')} onClick={() => resume(draft)}>
         <Icon name={draft.file ? 'file' : 'prompt'}/><span className="dpm-name" dir="rtl"><bdi dir="ltr">{draft.file?.path ?? t('rules')}</bdi></span>
       </button>)}
@@ -122,7 +123,11 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, e
   </nav>
 }
 
-export function RuleEditor({ t, doc, update, add, confirm }) {
+function validation(field, invalid) {
+  return field === invalid ? { 'aria-invalid': true, 'aria-describedby': 'dpm-error' } : {}
+}
+
+export function RuleEditor({ t, doc, update, add, confirm, invalid }) {
   const index = doc.rules.findIndex(r => r.id === doc.selected)
   const rule = doc.rules[index]
   if (!rule) return <div className="dpm-empty">
@@ -150,23 +155,23 @@ export function RuleEditor({ t, doc, update, add, confirm }) {
       <Button label={t('down')} icon="down" disabled={index === doc.rules.length - 1} onClick={() => reorder(1)}/>
       <Button label={t('remove')} icon="remove" variant="danger-icon" onClick={remove}/>
     </div>
-    <input id="dpm-name" type="text" value={rule.name} autoFocus={!rule.name}
+    <input id="dpm-name" type="text" value={rule.name} autoFocus={!rule.name} {...validation('name', invalid)}
       placeholder={t('nameHint')} onChange={event => change({ name: event.target.value })}/>
     <label htmlFor="dpm-text">{t('ruleBody')}</label>
-    <textarea id="dpm-text" value={rule.text} spellCheck={false} placeholder={t('ruleHint')}
+    <textarea id="dpm-text" value={rule.text} spellCheck={false} placeholder={t('ruleHint')} {...validation('text', invalid)}
       onChange={event => change({ text: event.target.value })}/>
     <small>{t('chars', { n: rule.text.length })}</small>
   </div>
 }
 
-export function FileEditor({ t, doc, update }) {
+export function FileEditor({ t, doc, update, invalid }) {
   if (!doc.editing) return <div className="dpm-empty"><Icon name="file" size={30}/>
     <h2>{t('missing')}</h2><p>{t('missingNote')}</p>
     <Button variant="primary" icon="add" onClick={() => update({ ...doc, editing: true })}>{t('create')}</Button>
   </div>
   return <div className="dpm-form">
     <label htmlFor="dpm-text">{t('fileBody')}</label>
-    <textarea id="dpm-text" spellCheck={false} autoFocus={doc.file.version === null} value={doc.text}
+    <textarea id="dpm-text" spellCheck={false} autoFocus={doc.file.version === null} value={doc.text} {...validation('text', invalid)}
       placeholder={t('fileHint')} onChange={event => update({ ...doc, text: event.target.value })}/>
     <small>{t('chars', { n: doc.text.length })}</small>
   </div>
@@ -194,19 +199,5 @@ export function Difference({ doc, latest, t }) {
       {from?.text !== to?.text ? <TextDifference t={t} before={from?.text ?? ''} after={to?.text ?? ''} conflict={!!latest}/>
         : from?.enabled !== to?.enabled && <pre>{to.text}</pre>}
     </section>)}
-  </div>
-}
-
-function TextDifference({ before, after, conflict, t }) {
-  const parts = React.useMemo(() => compare(before, after), [before, after])
-  const base = t(conflict ? 'latest' : 'before')
-  if (!parts) return <div className="dpm-comparison"><p>{t('fullComparison')}</p>
-    <h3>{base}</h3><pre>{before}</pre><h3>{t('after')}</h3><pre>{after}</pre></div>
-  if (!parts.length) return <div className="dpm-empty">{t('noChanges')}</div>
-  return <div className="dpm-form">
-    <div className="dpm-line"><span className="dpm-red">− {base}</span><span className="dpm-green">＋ {t('after')}</span></div>
-    <pre className="dpm-pre dpm-diff">{parts.map(({ kind, text }, i) =>
-      <span className={kind} key={i}><b aria-hidden="true">{kind === 'add' ? '+' : kind === 'del' ? '−' : ' '}</b>
-        <span>{text.replace(/\n$/, '')}{!text.endsWith('\n') && kind !== 'context' && <em> ↵ {t('newline')}</em>}</span></span>)}</pre>
   </div>
 }

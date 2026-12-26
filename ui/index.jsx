@@ -94,10 +94,11 @@ function Page({ t, useSessions, call, memory }) {
   }
 
   function show(next, tab = 'edit', focus = true) {
-    if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return }
+    if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
     const paused = shelf.paused(next)
     setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null)
     setLatest(paused?.latest ?? null); setError(null); setNotice(null)
+    return true
   }
 
   async function populate(data, active) {
@@ -149,18 +150,21 @@ function Page({ t, useSessions, call, memory }) {
   }
   const ruleDraft = isRule ? doc : shelf.entries.get('rules') ?? (listing && rulesDoc(listing))
   function select(id, tab = 'edit') {
-    const next = { ...ruleDraft, selected: id ?? null }
-    show(next, tab)
+    return editRules({ ...ruleDraft, selected: id ?? null }, tab)
+  }
+  function editRules(next, tab = 'edit') {
+    if (!show(next, tab)) return false
     if (!isRule && changed(next)) {
       run(() => call('list', { sessionId }), data => {
         setListing(current => ({ ...current, ...data })); setError(restoreIssue(next, data))
       })
     } else if (isRule && conflict) setError('STALE_RULES')
     else if (changed(next)) setError(restoreIssue(next, listing))
+    return true
   }
   function add() {
     const id = crypto.randomUUID()
-    show({ ...ruleDraft, selected: id, rules: [...ruleDraft.rules, { id, name: '', text: '', enabled: false }] })
+    return editRules({ ...ruleDraft, selected: id, rules: [...ruleDraft.rules, { id, name: '', text: '', enabled: false }] })
   }
   function resume(draft) {
     if (draft.kind === 'rules') return select(draft.selected)
@@ -317,7 +321,7 @@ function Page({ t, useSessions, call, memory }) {
         <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing(current => ({ ...current, suggestion: null })))}>{t('dismiss')}</Button>
       </div>}
       {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
-        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, resume, retryProject, call }} drafts={shelf.entries}
+        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, editRules, resume, retryProject, call }} drafts={shelf.entries}
           onHit={(hit, query, caseSensitive) => selectFile(hit, { query, caseSensitive })}/>
         <article className="dpm-editor" ref={editor} onSelect={e => shelf.remember(doc, e.target)}
           onScrollCapture={e => shelf.remember(doc, e.target)}>

@@ -2,7 +2,7 @@ import React from 'react'
 import { compare, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
 import { visibleGroups } from './navigation.js'
 import { ProjectSearch } from './ProjectSearch.jsx'
-import { MAX_RULES } from '../lib/shared.js'
+import { RuleList } from './RuleList.jsx'
 import { draftKey, MAX_DRAFTS } from './drafts.js'
 
 const paths = {
@@ -103,9 +103,7 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, drafts, resume, retryProject, call, onHit }) {
-  const rules = ruleDraft.rules
-  const selected = doc.kind === 'rules' ? doc.selected : null
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, editRules, drafts, resume, retryProject, call, onHit }) {
   return <nav className="dpm-library" aria-label={t('title')}>
     {!!drafts.size && <section className="dpm-group">
       <h3>{t('dirty')}<span>{drafts.size} / {MAX_DRAFTS}</span></h3>
@@ -115,18 +113,7 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, d
       </button>)}
       <p>{t('draftNote')}</p>
     </section>}
-    <section className="dpm-group">
-      <h3>{t('rules')}<span>{rules.length}</span></h3>
-      {rules.map((rule, index) => <button type="button" key={rule.id} className="dpm-row"
-        aria-pressed={selected === rule.id} onClick={() => select(rule.id)} title={rule.name}>
-        <span className="dpm-number">{index + 1}</span><span className="dpm-name">{rule.name || t('unnamed')}</span>
-        <small className={rule.enabled ? 'enabled' : ''}>{t(rule.enabled ? 'on' : 'off')}</small>
-      </button>)}
-      <button type="button" className="dpm-row dpm-add" disabled={rules.length >= MAX_RULES} onClick={add}>
-        <Icon name="add"/>{t('newRule')}</button>
-      <button type="button" className="dpm-row" onClick={() => select(selected ?? rules[0]?.id, 'preview')}>
-        <Icon name="eye"/>{t('preview')}</button>
-    </section>
+    <RuleList {...{ t, select, add }} active={doc.kind === 'rules'} rulesDoc={ruleDraft} onChange={editRules}/>
     <section className="dpm-group"><h3>{t('global')}</h3>
       <FileRows t={t} files={listing.files.filter(file => file.scope === 'global')} selected={doc.file?.id} selectFile={selectFile}/>
     </section>

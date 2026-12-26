@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFile, stat } from 'node:fs/promises'
+import { readFile, readdir, stat } from 'node:fs/promises'
 import { dictionary } from '../ui/i18n.js'
 import { againstLatest, changed, compare, fileDoc, fileEndpoint, fileTarget, filterProjects, mainSession, move, payload,
   projectGroups, ruleChanges, rulesDoc, summary, targetIssue, updateFileStatus } from '../ui/model.js'
@@ -146,7 +146,8 @@ test('安装清单、双语文案、入口、图标与客户端依赖完整', as
   const icon = new URL(pkg.exports['./icon'], root)
   assert.ok((await stat(icon)).size <= 256 * 1024)
   assert.doesNotMatch(await read(icon), /<script|<foreignObject|\shref=/i)
-  const sources = [await read('ui/index.jsx'), await read('ui/components.jsx')].join('\n')
+  const components = (await readdir(new URL('ui/', root))).filter(file => file.endsWith('.jsx'))
+  const sources = (await Promise.all(components.map(file => read('ui/' + file)))).join('\n')
   for (const locale of ['en', 'zh']) {
     const { meta } = JSON.parse(await read(`locale/${locale}.json`))
     assert.ok(meta.title && meta.description)

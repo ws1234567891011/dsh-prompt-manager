@@ -51,7 +51,7 @@ async function fixture(t) {
       await state.beforeWrite?.(path)
       const info = await metadata(path)
       if (guard.kind === 'createIfAbsent') {
-        if (info) throw Object.assign(new Error(), { code: 'FS_ALREADY_EXISTS' })
+        if (info) throw Object.assign(new Error(), { code: 'FS_NOT_OBSERVED' })
         await mkdir(dirname(path), { recursive: true })
       } else {
         assert.equal(guard.kind, 'replaceIfVersion')
@@ -114,7 +114,7 @@ test('预览不创建全局目录；首次写入和后续保存都有版本保�
   const { service, state } = await fixture(t)
   const [file] = (await service.list(null)).files
   assert.deepEqual(await service.read(null, file.id), { ...file, text: '', version: null })
-  assert.deepEqual(await service.preview(null, file.id, null, '规则\r\n'), { before: '', after: '规则\n' })
+  assert.deepEqual(await service.preview(null, file.id, null, '规则\r\n'), { before: '', after: '规则\n', change: 'create', size: 7 })
   assert.equal(await metadata(file.directory), undefined)
   const first = await service.save(null, file.id, null, '规则\r\n')
   assert.equal(first.size, 7)
@@ -284,7 +284,7 @@ test('已关闭或远程会话下仍可预览和保存非活动项目，并拒�
   const file = quiet.files[0]
   const opened = await service.read('closed', file.id, 'quiet')
   assert.equal(opened.version, null)
-  assert.deepEqual(await service.preview(null, file.id, null, '你好', 'quiet'), { before: '', after: '你好' })
+  assert.deepEqual(await service.preview(null, file.id, null, '你好', 'quiet'), { before: '', after: '你好', change: 'create', size: 6 })
   assert.equal(await metadata(file.path), undefined)
   state.remote = { id: 'far', cwd: '/remote' }
   const saved = await service.save('s', file.id, null, '本地', 'quiet')
@@ -361,4 +361,49 @@ test('项目枚举并发有界且支持中途取消', async t => {
   }
   await assert.rejects(service.listProjects(null, cancel.signal), { name: 'AbortError' })
   await assert.rejects(service.listProjects(null, cancel.signal), { name: 'AbortError' })
+})
+
+test('03/05 创建空文件是变更，重复保存与等价换行不写磁盘', async t => {
+  const { service, state } = await fixture(t)
+  const [{ id }] = (await service.list(null)).files
+  assert.equal((await service.preview(null, id, null, '')).change, 'create')
+  const blank = await service.save(null, id, null, '')
+  assert.equal((await service.preview(null, id, blank.version, '')).change, 'unchanged')
+  assert.deepEqual(await service.save(null, id, blank.version, ''), blank)
+  const next = await service.save(null, id, blank.version, 'a\nb')
+  assert.deepEqual(await service.save(null, id, next.version, 'a\r\nb'), next)
+  assert.equal(state.guards.length, 2)
+})
+
+test('保存后逐字节复核：混合换行的空行和首位 U+FEFF 正文不会丢失', async t => {
+  const { service } = await fixture(t)
+  const { id, path } = (await service.list('s')).files[2]
+  for (const [original, text] of [['A\rB\nC', 'A\n\nC'], ['a\rb\nc\nd', '\n\n\n'],
+    ['a\nb\rc', 'a\n\n\n'], ['a', '\uFEFFx'], ['\uFEFFa', '\uFEFF\uFEFFx']]) {
+    await writeFile(path, original)
+    const { version } = await service.read('s', id)
+    const preview = await service.preview('s', id, version, text)
+    const result = await service.save('s', id, version, text)
+    assert.deepEqual(result, await service.read('s', id))
+    assert.equal(result.text, text)
+    assert.equal(preview.size, (await readFile(path)).length)
+    assert.equal(preview.after, text)
+  }
+})
+
+test('回执版本采样前后发生外部替换，不能把外部版本和草稿拼成已保存结果', async t => {
+  const { service, ctx, state } = await fixture(t)
+  const { id, path } = (await service.list('s')).files[2]
+  const write = ctx.fs.writeBytes
+  for (const beforeReceipt of [true, false]) {
+    const { version } = await service.read('s', id)
+    ctx.fs.writeBytes = async (...args) => {
+      const result = await write(...args)
+      await writeFile(path, 'external\r\n')
+      return beforeReceipt ? { ...result, version: (await metadata(path)).version } : result
+    }
+    await assert.rejects(service.save('s', id, version, 'mine'), { code: 'STALE_VERSION' })
+    assert.equal(await readFile(path, 'utf8'), 'external\r\n')
+  }
+  assert.equal(state.guards.length, 2)
 })

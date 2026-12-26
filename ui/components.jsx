@@ -1,6 +1,6 @@
 import React from 'react'
 import { compare, filterProjects, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
-import { MAX_NAME, MAX_RULES } from '../lib/shared.js'
+import { MAX_RULES } from '../lib/shared.js'
 
 const paths = {
   prompt: 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3.25A2 2 0 0 1 3 16V6a2 2 0 0 1 2-2Z M7 8l3 3-3 3m6 0h4',
@@ -141,7 +141,7 @@ export function RuleEditor({ t, doc, update, add, confirm }) {
       <Button label={t('down')} icon="down" disabled={index === doc.rules.length - 1} onClick={() => reorder(1)}/>
       <Button label={t('remove')} icon="remove" variant="danger-icon" onClick={remove}/>
     </div>
-    <input id="dpm-name" type="text" maxLength={MAX_NAME} value={rule.name} autoFocus={!rule.name}
+    <input id="dpm-name" type="text" value={rule.name} autoFocus={!rule.name}
       placeholder={t('nameHint')} onChange={event => change({ name: event.target.value })}/>
     <label htmlFor="dpm-text">{t('ruleBody')}</label>
     <textarea id="dpm-text" value={rule.text} spellCheck={false} placeholder={t('ruleHint')}
@@ -170,6 +170,9 @@ export function PromptPreview({ rules, t }) {
 }
 
 export function Difference({ doc, latest, t }) {
+  if (doc.kind === 'file' && doc.editing && (latest ?? doc.file).version === null && doc.text === '') {
+    return <div className="dpm-empty">{t('emptyFile')}</div>
+  }
   if (doc.kind === 'file') return <TextDifference before={latest?.text ?? doc.file.text} after={doc.text} conflict={!!latest} t={t}/>
   const changes = ruleChanges(latest?.rules ?? doc.base, doc.rules)
   const heading = r => `${r.position}. [${t(r.enabled ? 'on' : 'off')}] ${r.name || t('unnamed')}`

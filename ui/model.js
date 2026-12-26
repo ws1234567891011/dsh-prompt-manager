@@ -1,5 +1,5 @@
 import { diffLines } from 'diff'
-import { assemble } from '../lib/shared.js'
+import { assemble, sameRules } from '../lib/shared.js'
 
 export function mainSession(state) {
   return Object.values(state.byId).find(item => (item.retainedBy.mainView ?? 0) > 0)?.id ?? null
@@ -68,10 +68,17 @@ export function fileDoc(file, sessionId) {
 export function changed(doc) {
   if (!doc) return false
   if (doc.kind === 'file') return doc.editing && (doc.file.version === null || doc.text !== doc.file.text)
-  return doc.base.length !== doc.rules.length || doc.rules.some((r, i) => {
-    const b = doc.base[i]
-    return r.id !== b.id || r.name !== b.name || r.text !== b.text || r.enabled !== b.enabled
-  })
+  return !sameRules(doc.base, doc.rules)
+}
+
+export function reviewed(doc, preview) {
+  if (doc.kind === 'rules') return { ...doc, rules: preview.rules }
+  return { ...doc, text: preview.after }
+}
+
+export function destructive(doc) {
+  if (doc.kind === 'rules') return !!assemble(doc.base) && !assemble(doc.rules)
+  return doc.file.version !== null && doc.file.text.length > 0 && !doc.text.trim()
 }
 
 export function payload(doc) {

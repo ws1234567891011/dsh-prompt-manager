@@ -1,11 +1,11 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { CHANNEL, ruleProblem } from '../lib/shared.js'
-import { againstLatest, changed, fileDoc, fileEndpoint, fileTarget, mainSession, payload, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
+import { againstLatest, changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
 import style from './style.css'
 
-const ID = 'dsh-prompt-manager'
+const ID = 'ws-dsh-prompt-manager'
 const conflictCodes = ['STALE_RULES', 'STALE_VERSION']
 const errorCode = error => Object.hasOwn(dictionary.en, error?.code) ? error.code : 'INTERNAL'
 
@@ -137,8 +137,10 @@ function Page({ t, useSessions, call, memory }) {
       setError(problem); return
     }
     // Never authorize a save from a different draft, including after a stale comparison.
-    run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc)), () => {
-      setChecked(doc); setLatest(null); setMode('diff'); setInEditor(true)
+    run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc)), preview => {
+      const next = reviewed(doc, preview)
+      setDoc(next); setChecked(preview.change === 'unchanged' ? null : next)
+      setLatest(null); setMode('diff'); setInEditor(true)
     }, 'working')
   }
   function compareLatest() {
@@ -173,8 +175,11 @@ function Page({ t, useSessions, call, memory }) {
         }) })
     })
   }
-  function save() {
+  function save(confirmed = false) {
     if (!dirty || latest || problem || busy || checked !== doc || issue) return
+    if (confirmed !== true && destructive(doc)) {
+      return confirm(isRule ? t('revokeAll') : t('clearConfirm', { path: doc.file.path }), t(saveLabel), () => save(true))
+    }
     run(async () => {
       const value = await call(isRule ? 'saveRules' : fileEndpoint('save', doc.file), payload(doc))
       if (memory.draft === doc) memory.draft = null

@@ -106,7 +106,7 @@ test('所有项目只面向所有者页面，跨项目接口不接受任意路�
 test('规则预览无副作用；排序、修改、全部关闭、清空及重启后准确恢复', async () => {
   const { call, domain, files, log, manager } = setup()
   const initial = await call('previewRules', full)
-  assert.deepEqual(initial.value, { before: '', after: '规则 {{cwd}}\n\ntwo\nlines' })
+  assert.deepEqual(initial.value, { before: '', after: '规则 {{cwd}}\n\ntwo\nlines', rules: full.rules, change: 'update' })
   assert.equal(manager.prompt(), '')
   assert.deepEqual(log, [])
   const saved = await call('saveRules', full)
@@ -192,4 +192,37 @@ test('工具与页面共用只读和提案检查，建议按会话隔离，不�
   await assert.rejects(tool.execute({ action: 'list' }, {}), { code: 'ACCESS_DENIED' })
   ctx.get = () => ({ resolve: () => ({ mode: 'read-only' }) })
   await assert.rejects(run({ action: 'list' }), { code: 'ACCESS_DENIED' })
+})
+
+test('慢预览不得覆盖较新的建议，已忽略的建议也不能被迟到请求恢复', async () => {
+  const { files, manager, call } = setup()
+  const input = { id: file.id, version: file.version, text: 'first' }
+  for (const dismiss of [false, true]) {
+    const preview = Promise.withResolvers()
+    files.preview = () => preview.promise
+    const earlier = manager.propose(sessionId, 'file', input)
+    const { token } = await manager.propose(sessionId, 'rules', full)
+    if (dismiss) await call('dismiss', { sessionId, token })
+    preview.resolve({ before: 'old', after: 'first' })
+    await assert.rejects(earlier, { code: 'STALE_PROPOSAL' })
+    assert.equal((await manager.query.list({ sessionId })).suggestion?.token, dismiss ? undefined : token)
+  }
+})
+
+test('停用插件取消排队请求，等待已进入文件层的写操作结束', async () => {
+  const { files, domain, log } = setup()
+  const ac = new AbortController(), started = Promise.withResolvers(), finish = Promise.withResolvers()
+  const manager = createManager(domain, files, ac.signal)
+  files.save = async (...args) => { started.resolve(args.at(-1)); await finish.promise }
+  const first = manager.owner.saveFile({ sessionId, id: file.id, text: 'x', version: file.version }, new AbortController().signal)
+  const signal = await started.promise
+  const second = manager.owner.saveRules(full)
+  ac.abort()
+  let done = false
+  const drain = manager.drain().then(() => { done = true })
+  await Promise.resolve()
+  assert.equal(done, false); assert.equal(signal.aborted, true)
+  finish.resolve()
+  await Promise.all([first, assert.rejects(second, { code: 'CANCELLED' }), drain])
+  assert.equal(done, true); assert.deepEqual(log, [])
 })

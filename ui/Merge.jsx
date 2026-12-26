@@ -1,0 +1,72 @@
+import React, { useMemo, useState } from 'react'
+import { Button } from './components.jsx'
+import { restoreMerge } from './merge.js'
+import style from './merge.css'
+
+const sides = [['base', 'mergeBase'], ['latest', 'latest'], ['draft', 'mergeDraft']]
+
+function Columns({ values, t, render, choice, choose }) {
+  return <div className="dpm-merge-columns">
+    {sides.map(([side, label]) => <div key={side}>
+      {choose && side !== 'base'
+        ? <Button aria-pressed={choice === side} onClick={() => choose(side)}>{choice === side && '✓ '}{t(label)}</Button>
+        : <h3>{t(label)}</h3>}
+      {render(values[side])}
+    </div>)}
+  </div>
+}
+
+export function Merge({ doc, latest, t, shelf, onAccept }) {
+  const saved = useMemo(() => shelf.paused(doc)?.state, [shelf, doc, latest])
+  const plan = useMemo(() => restoreMerge(doc, latest, saved), [doc, latest, saved])
+  const [state, setState] = useState({})
+  const current = state.plan === plan ? state : saved
+  const choices = current?.choices ?? {}, edits = current?.edits ?? {}
+  const merged = plan.resolve(choices)
+  const pending = plan.conflicts.filter((_, i) => choices[i] === undefined || choices[i] === 'manual').length
+  if (plan.error) return <p role="alert" className="dpm-red">{t(plan.error)}</p>
+
+  const files = doc.kind === 'file'
+  const columns = files ? { base: doc.file.version === null ? undefined : doc.file.text,
+    latest: latest.version === null ? undefined : latest.text, draft: doc.text }
+    : { base: doc.base, latest: latest.rules, draft: doc.rules }
+  const names = new Map(files ? [] : [...doc.base, ...latest.rules, ...doc.rules].map(r => [r.id, r.name || t('unnamed')]))
+  const rule = r => `[${t(r.enabled ? 'on' : 'off')}] ${r.name || t('unnamed')} · ${r.id}\n${r.text}`
+  function render(value) {
+    if (value === undefined) return <pre>{t('mergeAbsent')}</pre>
+    if (Array.isArray(value)) value = value.map((item, i) => `${i + 1}. ${typeof item === 'string' ? `${names.get(item)} · ${item}` : rule(item)}`).join('\n\n')
+    else if (typeof value === 'object') value = rule(value)
+    else if (typeof value === 'boolean') value = t(value ? 'on' : 'off')
+    return <pre>{value || t('mergeBlank')}{files && !!value && !value.endsWith('\n') && <small> ↵ {t('newline')}</small>}</pre>
+  }
+  return <section className="dpm-merge">
+    <style>{style}</style>
+    {saved && <p role="status">{t('mergePaused')}</p>}
+    {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} {...{ t, render }}/>}
+    <div className="dpm-line"><strong role="status">{pending ? t('mergePending', { count: pending }) : t('mergeReady')}</strong></div>
+    {plan.conflicts.map((conflict, i) => {
+      const { field, id, start, end } = conflict
+      const choice = choices[i], manual = choice === 'manual' || typeof choice?.text === 'string'
+      const heading = start === undefined ? t(field) : t(field, { from: start + 1, to: end, line: start + 1 })
+      const choose = value => {
+        const next = { plan, choices: { ...choices, [i]: value },
+          edits: typeof value === 'object' ? { ...edits, [i]: value } : edits }
+        setState(next)
+        shelf.pause(doc, latest, { ...next, plan: saved?.plan ?? plan })
+      }
+      return <fieldset key={i} className="dpm-merge-item">
+        <legend>{i + 1}. {id && `${names.get(id)} · ${id} / `}{heading}</legend>
+        <Columns values={conflict} {...{ t, render, choice, choose }}/>
+        {conflict.editable && <Button aria-pressed={manual} onClick={() => choose(edits[i] ?? 'manual')}>
+          {manual && '✓ '}{t('mergeManual')}</Button>}
+        {manual && <><p>{t('mergeManualNote')}</p><textarea aria-label={`${t('mergeManual')} · ${heading}`} spellCheck={false}
+          value={choice.text ?? conflict.draft} onChange={event => choose({ text: event.target.value })}/></>}
+      </fieldset>
+    })}
+    {merged && <details><summary>{t('mergeResult')}</summary>
+      {render(files ? (merged.editing ? merged.text : undefined) : merged.rules)}</details>}
+    <div className="dpm-line dpm-actions"><p className="dpm-flex">{t('mergeHint')}</p>
+      <Button variant="primary" disabled={!merged} onClick={() => merged && onAccept(merged)}>{t('mergeAccept')}</Button>
+    </div>
+  </section>
+}

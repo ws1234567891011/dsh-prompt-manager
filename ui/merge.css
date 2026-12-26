@@ -1,0 +1,16 @@
+.dpm-merge { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; container: dpm-merge / inline-size; font-size: 13px; }
+.dpm-root .dpm-merge-item { min-width: 0; padding: 8px 12px 12px; border: 1px solid var(--line); border-radius: 12px; }
+.dpm-merge-item legend { padding-inline: 5px; overflow-wrap: anywhere; font-weight: 550; }
+.dpm-merge-columns { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.dpm-merge-columns > div { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.dpm-merge-columns h3 { display: flex; min-height: 32px; align-items: center; }
+.dpm-root .dpm-editor .dpm-merge pre { min-height: 3.6em; max-height: 32vh; flex: auto; padding: 8px; font-size: 12px; }
+.dpm-root .dpm-editor .dpm-merge-item pre { max-height: 20vh; }
+.dpm-root .dpm-merge-item > :is(button,textarea) { margin-top: 8px; }
+.dpm-root .dpm-merge-item textarea { resize: vertical; height: 24vh; }
+.dpm-root .dpm-merge-item button[aria-pressed=true] { border-color: var(--brand); color: var(--brand); background: var(--accent); }
+.dpm-merge summary { padding-block: 6px; color: var(--brand); cursor: pointer; }
+@container dpm-merge (max-width: 480px) {
+  .dpm-merge-columns { grid-template-columns: minmax(0, 1fr); }
+  .dpm-merge .dpm-flex { flex-basis: 100%; }
+}

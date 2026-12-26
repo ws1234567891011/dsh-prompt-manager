@@ -1,5 +1,8 @@
+import { mergeLabels } from './merge.js'
+
 // Keep the two locales together so label changes cannot leave an untranslated branch.
 const labels = {
+  ...mergeLabels,
   nav: ['提示词', 'Prompts'], title: ['提示词管理', 'Prompt manager'],
   rules: ['系统规则', 'System rules'], global: ['全局文件', 'Global files'], project: ['当前项目', 'Current project'],
   refresh: ['刷新', 'Refresh'], retry: ['重试', 'Retry'], loading: ['正在读取…', 'Loading…'], saving: ['正在保存…', 'Saving…'],
@@ -48,8 +51,7 @@ const labels = {
   noChanges: ['没有文本变化', 'No text changes'], emptyFile: ['将创建一个空文件。', 'This will create an empty file.'], clearFile: ['将清空此文件的全部内容。', 'This will clear the entire file.'],
   before: ['已保存', 'Saved'], after: ['当前草稿', 'Draft'], latest: ['最新版本', 'Latest version'], newline: ['末尾无换行', 'No final newline'],
   fullComparison: ['改动较多，展示两个完整版本。', 'Large changes: showing both full versions.'],
-  checkLatest: ['与最新版对比', 'Compare with latest'], rebase: ['保留草稿继续编辑', 'Keep draft and edit'],
-  rebaseQ: ['将最新版本作为对比基准，保留整份草稿。不会自动合并；请补回需要的外部改动再保存。', 'Use the latest version as the baseline and keep your entire draft. Changes are not merged automatically; restore external edits before saving.'],
+  checkLatest: ['与最新版对比', 'Compare with latest'],
   useLatest: ['放弃草稿，使用新版', 'Discard draft and reload'],
   sessionChanged: ['当前会话已改变。草稿仍保留，回到原会话后才能保存该项目文件。', 'Session changed. Return to the original session to save this project draft.'],
   proposal: ['本会话有一份 Agent 修改建议，尚未应用。', 'This session has an unapplied agent suggestion.'],

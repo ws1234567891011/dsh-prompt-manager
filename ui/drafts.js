@@ -6,11 +6,11 @@ export const positionKey = doc => doc?.kind === 'rules' ? `rules:${doc.selected}
 
 // One shelf per mounted plugin, never persisted or shared between windows.
 export function createDrafts() {
-  const entries = new Map(), positions = new Map()
+  const entries = new Map(), positions = new Map(), merges = new Map()
   function forget(doc) {
     const key = draftKey(doc)
     if (entries.get(key) !== doc) return false
-    entries.delete(key)
+    entries.delete(key); merges.delete(key)
     if (key === 'rules') {
       for (const name of positions.keys()) if (name.startsWith('rules:')) positions.delete(name)
     } else positions.delete(key)
@@ -18,6 +18,21 @@ export function createDrafts() {
   }
   return {
     entries, positions, forget,
+    // Retain the exact comparison snapshot, never replay hunk indexes on a new version.
+    pause(doc, latest, state) {
+      const key = draftKey(doc)
+      if (doc.kind === 'file' && entries.get(key) === doc) merges.set(key, { doc, latest, state })
+    },
+    paused(doc) {
+      if (doc.kind !== 'file') return null
+      const saved = merges.get(draftKey(doc))
+      if (!saved || saved.doc.text !== doc.text || saved.doc.file.version !== doc.file.version ||
+          saved.doc.file.text !== doc.file.text) return null
+      // Preserve the saved version and bytes but retain only the newly authorized entry.
+      const { id, scope, path, directory, workspaceId, workspaceTitle } = doc.file
+      return { latest: { ...saved.latest, id, scope, path, directory, workspaceId, workspaceTitle }, state: saved.state }
+    },
+    finish(doc) { merges.delete(draftKey(doc)) },
     get: doc => entries.get(draftKey(doc)),
     last: () => Array.from(entries.values()).at(-1),
     track(doc) {
@@ -37,7 +52,7 @@ export function createDrafts() {
       positions.set(key, { start: element.selectionStart, end: element.selectionEnd, top: element.scrollTop })
       if (positions.size > 256) positions.delete(positions.keys().next().value)
     },
-    clear() { entries.clear(); positions.clear() },
+    clear() { entries.clear(); positions.clear(); merges.clear() },
   }
 }
 
@@ -51,4 +66,10 @@ export function viaEntry(draft, file, sessionId) {
 export function guardDrafts(shelf, event) {
   if (!shelf.entries.size) return
   event.preventDefault(); event.returnValue = ''
+}
+
+export function restoreIssue(doc, latest) {
+  if (doc.kind === 'rules') return doc.revision === latest.revision ? null : 'STALE_RULES'
+  if (draftKey(doc) !== pathKey(latest.path) || doc.file.id !== latest.id || doc.file.workspaceId !== latest.workspaceId) return 'INVALID_FILE'
+  return doc.file.version === latest.version && doc.file.text === latest.text ? null : 'STALE_VERSION'
 }

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createDrafts, guardDrafts, positionKey, viaEntry } from '../ui/drafts.js'
+import { createDrafts, guardDrafts, positionKey, restoreIssue, viaEntry } from '../ui/drafts.js'
 import { payload, rulesDoc } from '../ui/model.js'
 
 const file = id => ({ kind: 'file', sessionId: 's', editing: true, text: 'draft',
@@ -34,6 +34,16 @@ test('14–15 八份上限不会驱逐；过期响应不能清除较新的草稿
   const event = { preventDefault: () => n++ }
   s.forget(rule); guardDrafts(s, event); assert.equal(n, 1)
   s.clear(); guardDrafts(s, event); assert.equal(n, 1)
+})
+
+test('16 重新载入只检查目标、基准和版本，不把草稿静默移到新基准', () => {
+  const a = file('a')
+  assert.equal(restoreIssue(a, a.file), null)
+  assert.equal(restoreIssue(a, { ...a.file, version: null }), 'STALE_VERSION')
+  assert.equal(restoreIssue(a, { ...a.file, text: 'other' }), 'STALE_VERSION')
+  assert.equal(restoreIssue(a, file('b').file), 'INVALID_FILE')
+  assert.equal(restoreIssue(rule, { revision: 2 }), 'STALE_RULES')
+  assert.equal(a.file.version, '1'); assert.equal(a.text, 'draft')
 })
 
 test('14 放弃指定的本地草稿无需重读，不可读取的文件不占用剩余名额', () => {

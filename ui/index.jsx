@@ -1,10 +1,11 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { CHANNEL, ruleProblem } from '../lib/shared.js'
-import { againstLatest, changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
+import { changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
-import { createDrafts, guardDrafts, positionKey, viaEntry } from './drafts.js'
+import { createDrafts, guardDrafts, positionKey, restoreIssue, viaEntry } from './drafts.js'
+import { Merge } from './Merge.jsx'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -75,8 +76,9 @@ function Page({ t, useSessions, call, memory }) {
 
   function show(next, tab = 'edit', focus = true) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return }
-    setDoc(next); setMode(tab); setInEditor(focus); setChecked(null)
-    setLatest(null); setError(null); setNotice(null)
+    const paused = shelf.paused(next)
+    setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null)
+    setLatest(paused?.latest ?? null); setError(null); setNotice(null)
   }
 
   function load(restore = true) {
@@ -84,7 +86,8 @@ function Page({ t, useSessions, call, memory }) {
       setListing(data)
       const draft = restore ? shelf.last() : shelf.entries.get('rules')
       show(draft ?? rulesDoc(data, doc?.selected), 'edit', !!draft)
-      if (draft?.kind === 'rules' && draft.revision !== data.revision) setError('STALE_RULES')
+      if (draft?.kind === 'rules') setError(restoreIssue(draft, data))
+      if (draft?.file && !targetIssue(draft, data, sessionId)) verifyFile(draft)
     })
   }
 
@@ -105,8 +108,14 @@ function Page({ t, useSessions, call, memory }) {
   }
   const ruleDraft = isRule ? doc : shelf.entries.get('rules') ?? (listing && rulesDoc(listing))
   function select(id, tab = 'edit') {
-    show({ ...ruleDraft, selected: id ?? null }, tab)
-    if (ruleDraft.revision !== listing.revision) setError('STALE_RULES')
+    const next = { ...ruleDraft, selected: id ?? null }
+    show(next, tab)
+    if (!isRule && changed(next)) {
+      run(() => call('list', { sessionId }), data => {
+        setListing(current => ({ ...current, ...data })); setError(restoreIssue(next, data))
+      })
+    } else if (isRule && conflict) setError('STALE_RULES')
+    else if (changed(next)) setError(restoreIssue(next, listing))
   }
   function add() {
     const id = crypto.randomUUID()
@@ -115,6 +124,13 @@ function Page({ t, useSessions, call, memory }) {
   function resume(draft) {
     if (draft.kind === 'rules') return select(draft.selected)
     show(draft)
+    if (!targetIssue(draft, listing, sessionId)) verifyFile(draft)
+  }
+  function verifyFile(draft) {
+    read(draft.file, value => {
+      setListing(current => updateFileStatus(current, value))
+      setError(restoreIssue(draft, value))
+    })
   }
   function selectFile(file) {
     if (file.id === doc.file?.id) { setMode('edit'); setInEditor(true); return }
@@ -122,7 +138,9 @@ function Page({ t, useSessions, call, memory }) {
     read(file, value => {
       setListing(updateFileStatus(listing, value))
       const draft = shelf.get({ file: value })
-      show(draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId))
+      const next = draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId)
+      show(next)
+      if (draft) setError(restoreIssue(next, value))
     })
   }
   function read(file, accept) {
@@ -142,7 +160,7 @@ function Page({ t, useSessions, call, memory }) {
   }
 
   function check() {
-    if (!dirty || busy || issue) return
+    if (!dirty || busy || issue || conflict || latest) return
     if (problem) {
       const invalid = doc.rules.find(rule => ruleProblem([rule]))
       if (invalid) select(invalid.id)
@@ -159,13 +177,13 @@ function Page({ t, useSessions, call, memory }) {
     const accept = value => {
       setLatest(value); setMode('diff'); setChecked(null); setInEditor(true)
     }
-    if (isRule) run(() => call('library', { sessionId }), accept)
+    if (isRule) run(() => call('list', { sessionId }), accept)
     else read(doc.file, accept)
   }
-  function acceptLatest(keep) {
-    setListing(isRule ? latest : updateFileStatus(listing, latest))
-    const fresh = isRule ? rulesDoc(latest, doc.selected) : fileDoc(latest, sessionId)
-    show(keep ? againstLatest(doc, latest) : fresh)
+  function acceptLatest(merged) {
+    shelf.finish(doc)
+    setListing(current => isRule ? { ...current, ...latest } : updateFileStatus(current, latest))
+    show(merged ?? (isRule ? rulesDoc(latest, doc.selected) : fileDoc(latest, sessionId)))
   }
   function dismiss(suggestion) {
     return call('dismiss', { sessionId, token: suggestion.token })
@@ -183,6 +201,7 @@ function Page({ t, useSessions, call, memory }) {
       const target = next.file?.path ?? t('rules')
       const previous = shelf.get(next)
       const accept = () => {
+        if (previous) shelf.finish(previous)
         setListing(fresh); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
       }
       setQuestion({ message: t('reviewTarget', { target }), preview: next, safe: true,
@@ -236,7 +255,7 @@ function Page({ t, useSessions, call, memory }) {
       </header>
       {busy && <div role="status" className="dpm-loading"><progress aria-label={t(busy)}/>{t(busy)}</div>}
       {error && <div role="alert" className="dpm-message error">{t(error)}
-        {conflict && !issue && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
+        {conflict && !issue && !latest && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
       </div>}
       {notice && <div role="status" className="dpm-message ok">{t(notice)}</div>}
       {issue && <div role="alert" className="dpm-message warn">{t(issue)}</div>}
@@ -254,21 +273,26 @@ function Page({ t, useSessions, call, memory }) {
           </div>
           {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
           {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
-          <div className="dpm-tabs">
+          {!latest && <div className="dpm-tabs">
             {(isRule ? ['edit', 'diff', 'preview'] : ['edit', 'diff']).map(tab =>
               <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}
-          </div>
-          {mode === 'diff' ? <Difference t={t} doc={doc} latest={latest}/>
+          </div>}
+          {latest ? <Merge {...{ doc, latest, t, shelf }} onAccept={acceptLatest}/>
+            : mode === 'diff' ? <Difference t={t} doc={doc}/>
             : mode === 'preview' ? <PromptPreview t={t} rules={doc.rules}/>
             : isRule ? <RuleEditor {...{ t, doc, update, add, confirm }}/>
             : <FileEditor {...{ t, doc, update }}/>}
           <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
-            <p>{t(latest ? 'rebaseQ' : isRule ? 'rulesNote' : 'fileNote')}</p>
+            {!latest && <p>{t(isRule ? 'rulesNote' : 'fileNote')}</p>}
             <div className="dpm-line dpm-actions">
               {latest ? <>
-                <Button onClick={() => confirm(t('discardQ'), t('useLatest'), () => acceptLatest(false))}>{t('useLatest')}</Button>
-                <Button variant="primary" onClick={() => acceptLatest(true)}>{t('rebase')}</Button>
+                <Button onClick={() => confirm(t('discardQ'), t('useLatest'), () => acceptLatest())}>{t('useLatest')}</Button>
+                <Button onClick={() => {
+                  const cancel = () => { shelf.finish(doc); show(doc); setError(isRule ? 'STALE_RULES' : 'STALE_VERSION') }
+                  if (shelf.paused(doc)) confirm(t('mergeCancelQuestion'), t('mergeDrop'), cancel)
+                  else cancel()
+                }}>{t('cancel')}</Button>
               </> : <>
                 {dirty && <Button onClick={discard}>{t('discard')}</Button>}
                 <Button variant="primary" disabled={!dirty || !!issue || conflict} onClick={submit}>

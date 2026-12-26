@@ -1,0 +1,169 @@
+import { diffArrays } from 'diff'
+import { againstLatest } from './model.js'
+
+export const mergeLabels = {
+  mergePaused: ['已恢复上次的对比快照和手动编辑。生成草稿后仍需检查当前版本。', 'Restored the comparison snapshot and manual edits. Review the current version again before saving.'],
+  mergeCancelQuestion: ['放弃本次合并选择和手动编辑？原草稿会保留。', 'Discard merge choices and manual edits? The original draft will be kept.'],
+  mergeDrop: ['放弃合并', 'Discard merge'],
+  mergeBase: ['原始版本', 'Original'], mergeDraft: ['我的草稿', 'My draft'],
+  mergeAccept: ['生成合并草稿', 'Create merged draft'], mergeResult: ['合并结果预览', 'Preview merged draft'],
+  mergeHint: ['只生成草稿，不会写入。请继续编辑并检查后再保存。', 'Creates a draft only. Edit and review it before saving.'],
+  mergePending: ['还有 {count} 处冲突，请逐项选择。', 'Choose how to resolve each conflict ({count} left).'],
+  mergeReady: ['没有未解决的冲突', 'No unresolved conflicts'], mergeBlank: ['（空）', '(empty)'],
+  mergeAbsent: ['（不存在）', '(absent)'], mergeEnabled: ['启用状态', 'Enabled state'],
+  mergeRemove: ['删除与修改冲突', 'Deletion vs. change'], mergeOrder: ['规则顺序（保留双方新增的规则）', 'Rule order (keeps additions from both sides)'],
+  mergeRange: ['原文第 {from}–{to} 行', 'Original lines {from}–{to}'], mergeInsert: ['原文第 {line} 行之前插入', 'Insertion before original line {line}'],
+  mergeManual: ['手动编辑', 'Edit manually'], mergeWhole: ['内容过大或无法可靠定位改动，请手动合并全文。', 'Too large or ambiguous for a reliable merge. Merge the full text manually.'],
+  mergeManualNote: ['请编辑下方内容，注意保留需要的换行；如无需改动，请直接选择版本。', 'Edit the text below, including line breaks. To keep a version unchanged, choose it above.'],
+  mergeCreated: ['文件已在别处创建，请核对全文。', 'This file was created elsewhere. Review the entire text.'],
+  mergeDeleted: ['文件已在别处删除。保留内容后保存将重新创建文件。', 'This file was deleted elsewhere. Saving retained content will recreate it.'],
+}
+
+const fields = ['name', 'text', 'enabled']
+const equalOrder = (a, b) => a.length === b.length && a.every((id, i) => id === b[i])
+
+// Preserve the preferred order; place the other side's unique IDs before their next shared neighbour.
+function weave(preferred, other) {
+  const ids = preferred.slice()
+  let at = ids.length
+  for (let i = other.length - 1; i >= 0; i--) {
+    const index = ids.indexOf(other[i])
+    if (index < 0) ids.splice(at, 0, other[i])
+    else at = index
+  }
+  return ids
+}
+
+function mergeRules(doc, latest, ask) {
+  const [base, remote, draft] = [doc.base, latest.rules, doc.rules].map(list => new Map(list.map(r => [r.id, r])))
+  const rows = new Map()
+  for (const id of new Set([...base.keys(), ...remote.keys(), ...draft.keys()])) {
+    const b = base.get(id), r = remote.get(id), d = draft.get(id)
+    if (!r || !d) {
+      if (!r && !d) continue
+      if (!b) { rows.set(id, () => r ?? d); continue }
+      const order = [...(r ? remote : draft).keys()]
+      const ids = [...base.keys()].filter(key => order.includes(key))
+      const moved = ids.some(key => (ids.indexOf(key) < ids.indexOf(id)) !== (order.indexOf(key) < order.indexOf(id)))
+      if (moved || fields.some(key => b[key] !== (r ?? d)[key])) rows.set(id, ask({ field: 'mergeRemove', id, base: b, latest: r, draft: d }))
+      continue
+    }
+    const values = fields.map(key => {
+      if (r[key] === d[key] || b?.[key] === d[key]) return () => r[key]
+      if (b?.[key] === r[key]) return () => d[key]
+      const field = { name: 'ruleName', text: 'ruleBody', enabled: 'mergeEnabled' }[key]
+      return ask({ field, id, base: b?.[key], latest: r[key], draft: d[key] })
+    })
+    rows.set(id, choices => ({ id, name: values[0](choices), text: values[1](choices), enabled: values[2](choices) }))
+  }
+  const [b, r, d] = [base, remote, draft].map(map => [...map.keys()].filter(id => rows.has(id)))
+  const left = weave(r, d), right = weave(d, r)
+  const unchanged = (ids, side, other) => equalOrder(ids, b.filter(id => side.has(id))) && ids.every(id => other.has(id))
+  let order
+  if (equalOrder(left, right) || unchanged(d, draft, remote)) order = () => left
+  else if (unchanged(r, remote, draft)) order = () => right
+  else order = ask({ field: 'mergeOrder', base: b, latest: left, draft: right })
+  return choices => {
+    const rules = order(choices).map(id => rows.get(id)(choices)).filter(Boolean)
+    const selected = rules.find(r => r.id === doc.selected)?.id ?? rules[0]?.id ?? null
+    return { ...againstLatest(doc, latest), rules, selected }
+  }
+}
+
+// Line tokens include their terminators. Reject ambiguous alignments by comparing edits from both ends.
+function edits(base, next, backwards) {
+  const tokens = list => backwards ? list.slice().reverse() : list
+  const parts = diffArrays(tokens(base), tokens(next), { timeout: 50, maxEditLength: 512 })
+  if (!parts) return null
+  let pos = 0, edit
+  const changes = []
+  for (const part of tokens(parts)) {
+    if (!part.added && !part.removed) { pos += part.count; edit = null; continue }
+    if (!edit) changes.push(edit = { start: pos, end: pos, text: '' })
+    if (part.removed) edit.end = pos += part.count
+    else edit.text += tokens(part.value).join('')
+  }
+  return changes
+}
+
+function mergeFile(doc, latest, ask) {
+  const base = doc.file.text, draft = doc.text
+  const result = text => ({ ...againstLatest(doc, latest), text })
+  const manual = field => {
+    const read = ask({ field, base: doc.file.version === null ? undefined : base,
+      latest: latest.version === null ? undefined : latest.text, draft, editable: true })
+    return choices => {
+      const text = read(choices)
+      return text === undefined ? { ...result(''), editing: false } : result(text)
+    }
+  }
+  if (latest.version === null && doc.file.version !== null) return manual('mergeDeleted')
+  if (doc.file.version === null && latest.version !== null && draft !== latest.text) return manual('mergeCreated')
+  if (base.length + latest.text.length + draft.length > 300000) return manual('mergeWhole')
+  if (latest.text === draft || latest.text === base || draft === base) return () => result(draft === base ? latest.text : draft)
+  const lines = text => text.match(/[^\n]*\n|[^\n]+$/g) ?? []
+  const source = lines(base), all = []
+  for (const [side, text] of [['latest', latest.text], ['draft', draft]]) {
+    const next = lines(text)
+    if (Math.max(source.length, next.length) > 12000) return manual('mergeWhole')
+    const changes = edits(source, next, false)
+    if (!changes || JSON.stringify(changes) !== JSON.stringify(edits(source, next, true))) return manual('mergeWhole')
+    // A move looks like deletion + insertion. Resolving only the deletion could duplicate the moved text.
+    const removed = new Set(changes.flatMap(e => source.slice(e.start, e.end)))
+    if (changes.some(e => lines(e.text).some(line => removed.has(line)))) return manual('mergeWhole')
+    all.push(...changes.map(change => ({ ...change, side })))
+  }
+  all.sort((a, b) => a.start - b.start || a.end - b.end)
+  const slice = (from, to) => source.slice(from, to).join('')
+  let cursor = 0, i = 0
+  const chunks = []
+  while (i < all.length) {
+    const { start } = all[i]
+    let end = start
+    const group = []
+    // Group transitive overlaps. Insertions on either boundary may change the meaning of a replacement.
+    const overlaps = next => next.start < end || next.start === end && (next.end === end || group.at(-1).start === end)
+    do {
+      const change = all[i++]
+      end = Math.max(end, change.end)
+      group.push(change)
+    } while (i < all.length && overlaps(all[i]))
+    function apply(side) {
+      let at = start, text = ''
+      for (const e of group) if (e.side === side) { text += slice(at, e.start) + e.text; at = e.end }
+      return text + slice(at, end)
+    }
+    const before = slice(cursor, start), original = slice(start, end), r = apply('latest'), d = apply('draft')
+    const read = r === d || d === original ? () => r : r === original ? () => d
+      : ask({ field: start === end ? 'mergeInsert' : 'mergeRange', start, end, base: original, latest: r, draft: d, editable: true })
+    chunks.push(choices => before + read(choices))
+    cursor = end
+  }
+  return choices => result(chunks.map(read => read(choices)).join('') + slice(cursor))
+}
+
+// A timed diff may fall back to a single hunk. Keep its original alignment on resume.
+export function restoreMerge(doc, latest, saved) {
+  if (!saved) return planMerge(doc, latest)
+  return { ...saved.plan, resolve(choices) {
+    const merged = saved.plan.resolve(choices)
+    return merged && { ...merged, sessionId: doc.sessionId, file: latest }
+  } }
+}
+
+export function planMerge(doc, latest) {
+  const conflicts = []
+  const blocked = error => ({ error, conflicts, resolve: () => null })
+  if (doc.kind === 'file') {
+    if (['id', 'workspaceId', 'path'].some(key => doc.file[key] !== latest[key])) return blocked('INVALID_FILE')
+  } else if ([doc.base, latest.rules, doc.rules].some(list => new Set(list.map(r => r.id)).size !== list.length)) return blocked('DUPLICATE_ID')
+  const ask = conflict => {
+    const index = conflicts.push(conflict) - 1
+    return choices => typeof choices[index] === 'string' ? conflict[choices[index]] : choices[index].text
+  }
+  const build = (doc.kind === 'file' ? mergeFile : mergeRules)(doc, latest, ask)
+  return { conflicts, resolve(choices = []) {
+    if (conflicts.some((c, i) => !['latest', 'draft'].includes(choices[i]) && !(c.editable && typeof choices[i]?.text === 'string'))) return null
+    return build(choices)
+  } }
+}

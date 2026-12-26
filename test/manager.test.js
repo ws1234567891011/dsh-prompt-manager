@@ -185,6 +185,13 @@ test('拒绝无权调用、伪造字段和无效内容，规则预算按 UTF-8 �
   assert.deepEqual(log, [])
 })
 
+test('44 文件分页不复制编辑器专用的混合换行映射', async () => {
+  const { files, run, call } = setup()
+  files.read = async () => ({ ...file, format: { mixed: 'abc'.repeat(10000) } })
+  assert.equal((await call('readFile', { sessionId, id: file.id })).value.format.mixed.length, 30000)
+  assert.deepEqual(await run({ action: 'read_file', id: file.id }), { ...file, nextOffset: null })
+})
+
 test('工具与页面共用只读和提案检查，建议按会话隔离，不能借工具保存或确认', async () => {
   const { call, run, manager, log, ctx, tool } = setup()
   const listing = await run({ action: 'list' })

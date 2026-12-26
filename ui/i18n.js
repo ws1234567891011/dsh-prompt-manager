@@ -2,6 +2,7 @@ import { mergeLabels } from './merge.js'
 import { findLabels } from './find.js'
 import { reuseLabels } from './reuse.js'
 import { bulkLabels } from './bulk.js'
+import { insightLabels } from './insights.js'
 
 // Keep the two locales together so label changes cannot leave an untranslated branch.
 const labels = {
@@ -11,6 +12,7 @@ const labels = {
   ...findLabels,
   ...reuseLabels,
   ...bulkLabels,
+  ...insightLabels,
   hitGone: ['文件或草稿已变更，无法确定原匹配位置，请重新搜索。', 'The file or draft changed and the match is no longer clear. Search again.'],
   hitMoved: ['内容与检索时不同，已在当前文本中重新定位。', 'The content has changed. The match was located again in the current text.'],
   nav: ['提示词', 'Prompts'], title: ['提示词管理', 'Prompt manager'],

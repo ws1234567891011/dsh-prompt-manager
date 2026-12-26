@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { CHANNEL, ruleProblem } from '../lib/shared.js'
-import { changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
+import { changed, destructive, fileDoc, fileEndpoint, fileTarget, mainSession, payload, reviewed, rulesDoc, targetIssue, updateFileStatus } from './model.js'
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
@@ -9,6 +9,7 @@ import { Merge } from './Merge.jsx'
 import { applyGroups, fetchBatch, projectBatches, sharedBy } from './navigation.js'
 import { locateHit } from './find.js'
 import { Reuse } from './Reuse.jsx'
+import { Insights } from './Insights.jsx'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -53,7 +54,7 @@ function Page({ t, useSessions, call, memory }) {
   const issue = targetIssue(doc, listing, sessionId)
   const problem = isRule && dirty ? ruleProblem(doc.rules) : null
   const conflict = conflictCodes.includes(error) && dirty
-  const stats = isRule && summary(doc.rules)
+  const enabled = isRule && doc.rules.filter(rule => rule.enabled).length
 
   const cursor = positionKey(doc)
   useLayoutEffect(() => {
@@ -327,13 +328,14 @@ function Page({ t, useSessions, call, memory }) {
           onScrollCapture={e => shelf.remember(doc, e.target)}>
           <div className="dpm-line dpm-meta">
             <h2>{title}</h2><small>{isRule ? t('scope') : doc.file.workspaceTitle || t(doc.file.scope)}</small>
-            {isRule && <small className="dpm-stats">{t('active', { count: stats.count, total: doc.rules.length })} · {(stats.bytes / 1024).toFixed(1)} / 64 KiB</small>}
+            {isRule && <small className="dpm-stats">{t('active', { count: enabled, total: doc.rules.length })}</small>}
           </div>
           {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
           {shared.length > 1 && <details className="dpm-shared"><summary>{t('sharedFile', { count: shared.length })}</summary>
             {shared.map(group => <p key={group.key}>{group.title} · {group.path}</p>)}</details>}
           {doc.file?.scope === 'project' && !doc.file.workspaceId && <p className="dpm-hint">{t('sessionBound')}</p>}
           {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
+          {!latest && mode !== 'reuse' && <Insights {...{ t, doc, select }}/>}
           {!latest && <div className="dpm-tabs">
             {(isRule ? ['edit', 'diff', 'preview'] : doc.editing && !conflict && !issue ? ['edit', 'diff', 'reuse'] : ['edit', 'diff']).map(tab =>
               <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}

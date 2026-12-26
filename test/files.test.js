@@ -5,6 +5,8 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { createFileService } from '../lib/files.js'
 import { searchEndpoints } from '../lib/search.js'
+import { fileFormat } from '../lib/format.js'
+import { fileInsights } from '../ui/insights.js'
 
 const MiB = 1024 * 1024
 
@@ -114,8 +116,8 @@ test('缺失、不可用或远程会话只开放本机全局；根标记读取�
 test('预览不创建全局目录；首次写入和后续保存都有版本保护，id 稳定', async t => {
   const { service, state } = await fixture(t)
   const [file] = (await service.list(null)).files
-  assert.deepEqual(await service.read(null, file.id), { ...file, text: '', version: null })
-  assert.deepEqual(await service.preview(null, file.id, null, '规则\r\n'), { before: '', after: '规则\n', change: 'create', size: 7 })
+  assert.deepEqual(await service.read(null, file.id), { ...file, text: '', version: null, format: fileFormat('') })
+  assert.deepEqual(await service.preview(null, file.id, null, '规则\r\n'), { before: '', after: '规则\n', change: 'create', size: 7, format: fileFormat('规则\n') })
   assert.equal(await metadata(file.directory), undefined)
   const first = await service.save(null, file.id, null, '规则\r\n')
   assert.equal(first.size, 7)
@@ -137,6 +139,28 @@ test('保留 BOM、CRLF 和混合换行，不增删结尾换行', async t => {
   const next = await service.save('s', file.id, opened.version, '甲\n乙\n丙\n丁\n')
   assert.equal(await readFile(file.path, 'utf8'), '\uFEFF甲\r\n乙\n丙\r丁\r\n')
   assert.deepEqual(await service.read('s', file.id), next)
+})
+
+test('44–45 自检、主机预览、落盘和重读的字节数及格式一致，超限不会写入', async t => {
+  const { service, state } = await fixture(t)
+  const { id, path } = (await service.list('s')).files.at(-1)
+  await writeFile(path, '\uFEFF1\r\n2\n3\r4')
+  let file = await service.read('s', id)
+  for (const text of ['首\n🙂\n第三\n\n', '单行\n', '汉字\n'.repeat(3), '']) {
+    const report = fileInsights(file.format, text)
+    const preview = await service.preview('s', id, file.version, text)
+    file = await service.save('s', id, file.version, text)
+    assert.equal(preview.size, report.size)
+    assert.equal(file.size, (await readFile(path)).length)
+    assert.equal(file.size, report.size)
+    assert.deepEqual(file.format, preview.format)
+    assert.deepEqual(file, await service.read('s', id))
+  }
+  const text = 'a'.repeat(MiB - 2)
+  assert.equal(fileInsights(file.format, text).details.over, 1)
+  await assert.rejects(service.save('s', id, file.version, text), { code: 'TOO_LARGE' })
+  assert.equal(state.guards.length, 4)
+  assert.equal(await readFile(path, 'utf8'), '\uFEFF')
 })
 
 test('拒绝伪造的路径和切换会话、目录或项目根前的 id', async t => {
@@ -285,7 +309,7 @@ test('已关闭或远程会话下仍可预览和保存非活动项目，并拒�
   const file = quiet.files[0]
   const opened = await service.read('closed', file.id, 'quiet')
   assert.equal(opened.version, null)
-  assert.deepEqual(await service.preview(null, file.id, null, '你好', 'quiet'), { before: '', after: '你好', change: 'create', size: 6 })
+  assert.deepEqual(await service.preview(null, file.id, null, '你好', 'quiet'), { before: '', after: '你好', change: 'create', size: 6, format: fileFormat('你好') })
   assert.equal(await metadata(file.path), undefined)
   state.remote = { id: 'far', cwd: '/remote' }
   const saved = await service.save('s', file.id, null, '本地', 'quiet')

@@ -1,0 +1,287 @@
+import React, { useLayoutEffect, useRef, useState } from 'react'
+import { CHANNEL, ruleProblem } from '../lib/shared.js'
+import { againstLatest, changed, fileDoc, fileEndpoint, fileTarget, mainSession, payload, rulesDoc, summary, targetIssue, updateFileStatus } from './model.js'
+import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
+import { dictionary } from './i18n.js'
+import style from './style.css'
+
+const ID = 'dsh-prompt-manager'
+const conflictCodes = ['STALE_RULES', 'STALE_VERSION']
+const errorCode = error => Object.hasOwn(dictionary.en, error?.code) ? error.code : 'INTERNAL'
+
+function Confirm({ question, close, t }) {
+  const ref = useRef(null)
+  useLayoutEffect(() => {
+    const dialog = ref.current
+    dialog.showModal()
+    return () => dialog.close()
+  }, [])
+  return <dialog ref={ref} className={'dpm-confirm' + (question.preview ? ' dpm-review' : '')} aria-labelledby="dpm-question" onCancel={close}>
+    <p id="dpm-question">{question.message}</p>
+    {question.preview && <Difference t={t} doc={question.preview}/>}
+    <div className="dpm-line"><Button onClick={close}>{t(question.preview ? 'close' : 'cancel')}</Button>
+      <Button variant={question.safe ? 'primary' : 'danger'} onClick={() => { close(); question.action() }}>{question.label}</Button>
+    </div>
+  </dialog>
+}
+
+function Page({ t, useSessions, call, memory }) {
+  const sessionId = useSessions(mainSession)
+  const [listing, setListing] = useState(null)
+  const [doc, setDoc] = useState(null)
+  const [mode, setMode] = useState('edit')
+  const [inEditor, setInEditor] = useState(false)
+  const [busy, setBusy] = useState('loading')
+  const [error, setError] = useState(null)
+  const [notice, setNotice] = useState(null)
+  const [latest, setLatest] = useState(null)
+  const [question, setQuestion] = useState(null)
+  const [checked, setChecked] = useState(null)
+  const sequence = useRef(0)
+  const dirty = changed(doc)
+  const isRule = doc?.kind === 'rules'
+  const issue = targetIssue(doc, listing, sessionId)
+  const problem = isRule && dirty ? ruleProblem(doc.rules) : null
+  const conflict = conflictCodes.includes(error) && dirty
+  const stats = isRule && summary(doc.rules)
+
+  // Keep a dirty draft in this client instance when the main panel unmounts. Never use browser storage.
+  useLayoutEffect(() => {
+    if (doc) memory.draft = dirty ? doc : null
+  }, [doc, dirty, memory])
+
+  // A late response from the previous session must never become the new editing target.
+  async function run(task, accept, status = 'loading') {
+    const ticket = ++sequence.current
+    setBusy(status); setNotice(null); setError(null)
+    try {
+      const result = await task()
+      if (ticket === sequence.current) accept(result)
+    } catch (err) {
+      if (ticket === sequence.current) setError(errorCode(err))
+    } finally {
+      if (ticket === sequence.current) setBusy(null)
+    }
+  }
+
+  function show(next, tab = 'edit', focus = true) {
+    setDoc(next); setMode(tab); setInEditor(focus); setChecked(null)
+    setLatest(null); setError(null); setNotice(null)
+  }
+
+  function load(restore = false) {
+    return run(() => call('library', { sessionId }), data => {
+      setListing(data)
+      const draft = restore ? memory.draft : null
+      show(draft ?? rulesDoc(data, doc?.selected), 'edit', !!draft)
+      if (draft?.kind === 'rules' && draft.revision !== data.revision) setError('STALE_RULES')
+    })
+  }
+
+  useLayoutEffect(() => {
+    setQuestion(null); setListing(null); setDoc(null)
+    void load(true)
+    return () => { sequence.current++ }
+  }, [sessionId])
+
+  function confirm(message, label, action, safe = false) {
+    setQuestion({ message, label, action, safe })
+  }
+  function leave(action) {
+    if (dirty) confirm(t('discardQ'), t('discard'), action)
+    else action()
+  }
+  function update(next) {
+    setDoc(next); setChecked(null); setLatest(null); setNotice(null)
+    if (!conflict) setError(null)
+  }
+  function select(id, tab = 'edit') {
+    if (isRule) {
+      setDoc({ ...doc, selected: id ?? null }); setInEditor(true); setMode(tab); setNotice(null)
+    } else leave(() => show(rulesDoc(listing, id), tab))
+  }
+  function add() {
+    const action = () => {
+      const base = isRule ? doc : rulesDoc(listing)
+      const id = crypto.randomUUID()
+      show({ ...base, selected: id, rules: [...base.rules, { id, name: '', text: '', enabled: false }] })
+    }
+    if (isRule) action(); else leave(action)
+  }
+  function selectFile(file) {
+    if (file.id === doc.file?.id) { setMode('edit'); setInEditor(true); return }
+    if (file.status === 'unavailable') { setError(file.reason || 'IO_ERROR'); return }
+    leave(() => read(file, value => {
+      setListing(updateFileStatus(listing, value))
+      show(fileDoc(value, sessionId))
+    }))
+  }
+  function read(file, accept) {
+    return run(() => call(fileEndpoint('read', file), fileTarget(file, sessionId)), accept)
+  }
+  function discard() {
+    leave(() => {
+      if (isRule || issue || error === 'INVALID_FILE') return load()
+      read(doc.file, value => {
+        setListing(updateFileStatus(listing, value))
+        show(fileDoc(value, sessionId))
+      })
+    })
+  }
+
+  function check() {
+    if (!dirty || busy || issue) return
+    if (problem) {
+      const invalid = doc.rules.find(rule => ruleProblem([rule]))
+      if (invalid) select(invalid.id)
+      setError(problem); return
+    }
+    // Never authorize a save from a different draft, including after a stale comparison.
+    run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc)), () => {
+      setChecked(doc); setLatest(null); setMode('diff'); setInEditor(true)
+    }, 'working')
+  }
+  function compareLatest() {
+    const accept = value => {
+      setLatest(value); setMode('diff'); setChecked(null); setInEditor(true)
+    }
+    if (isRule) run(() => call('library', { sessionId }), accept)
+    else read(doc.file, accept)
+  }
+  function acceptLatest(keep) {
+    setListing(isRule ? latest : updateFileStatus(listing, latest))
+    const fresh = isRule ? rulesDoc(latest, doc.selected) : fileDoc(latest, sessionId)
+    show(keep ? againstLatest(doc, latest) : fresh)
+  }
+  function dismiss(suggestion) {
+    return call('dismiss', { sessionId, token: suggestion.token })
+  }
+  function reviewSuggestion() {
+    run(async () => {
+      const fresh = await call('library', { sessionId })
+      const proposal = await call('suggestion', { sessionId, token: listing.suggestion.token })
+      if (proposal.kind === 'rules' && proposal.draft.revision !== fresh.revision) throw { code: 'STALE_PROPOSAL' }
+      return { fresh, proposal }
+    }, ({ fresh, proposal }) => {
+      const next = proposal.kind === 'rules'
+        ? { ...rulesDoc(proposal.draft), base: fresh.rules }
+        : { ...fileDoc(proposal.file, sessionId), text: proposal.text, editing: true }
+      const target = next.file?.path ?? t('rules')
+      setQuestion({ message: t('reviewTarget', { target }), preview: next, safe: true,
+        label: t(dirty ? 'replaceDraft' : 'useProposal'), action: () => leave(() => {
+          setListing(fresh); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
+        }) })
+    })
+  }
+  function save() {
+    if (!dirty || latest || problem || busy || checked !== doc || issue) return
+    run(async () => {
+      const value = await call(isRule ? 'saveRules' : fileEndpoint('save', doc.file), payload(doc))
+      if (memory.draft === doc) memory.draft = null
+      if (doc.proposal) await call('dismiss', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
+      return value
+    }, value => {
+      const suggestion = doc.proposal === listing.suggestion?.token ? null : listing.suggestion
+      if (isRule) {
+        setListing({ ...listing, ...value, suggestion }); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
+      } else {
+        setListing({ ...updateFileStatus(listing, value), suggestion }); show(fileDoc(value, sessionId)); setNotice('savedFile')
+      }
+    }, 'saving')
+  }
+  function switchTab(tab) {
+    if (tab === 'diff' && !latest && !conflict && dirty && !problem && !issue) { check(); return }
+    setMode(tab)
+  }
+  const submit = mode === 'diff' && checked === doc && !conflict && !latest ? save : check
+  const saveLabel = isRule ? 'apply' : doc?.file.version === null ? 'createFile' : 'save'
+  const title = isRule ? t('rules') : doc?.file.name
+  const showProposal = listing?.suggestion && listing.suggestion.token !== doc?.proposal
+
+  return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault()
+      if (!event.repeat && !question && !latest && !conflict && doc && inEditor) submit()
+    }
+  }}>
+    <style>{style}</style>
+    <div className="dpm-page">
+      <header className="dpm-line dpm-head" data-window-drag="">
+        {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => setInEditor(false)}>{t('back')}</Button>}
+        <h1>{t('title')}</h1><span className="dpm-flex"/>
+        {dirty && <span className="dpm-dirty" title={t('draftNote')}>{t('dirty')}</span>}
+        <Button icon="refresh" disabled={!!busy} onClick={() => leave(() => load(!listing))}>{t(listing ? 'refresh' : 'retry')}</Button>
+      </header>
+      {busy && <div role="status" className="dpm-loading"><progress aria-label={t(busy)}/>{t(busy)}</div>}
+      {error && <div role="alert" className="dpm-message error">{t(error)}
+        {conflict && !issue && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
+      </div>}
+      {notice && <div role="status" className="dpm-message ok">{t(notice)}</div>}
+      {issue && <div role="alert" className="dpm-message warn">{t(issue)}</div>}
+      {showProposal && <div className="dpm-message">{t('proposal')}
+        <Button onClick={reviewSuggestion} disabled={!!busy}>{t('viewProposal')}</Button>
+        <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing({ ...listing, suggestion: null }))}>{t('dismiss')}</Button>
+      </div>}
+      {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
+        <Library {...{ t, listing, doc, select, selectFile, add }}/>
+        <article className="dpm-editor">
+          <div className="dpm-line dpm-meta">
+            <h2>{title}</h2><small>{isRule ? t('scope') : doc.file.workspaceTitle || t(doc.file.scope)}</small>
+            {isRule && <small className="dpm-stats">{t('active', { count: stats.count, total: doc.rules.length })} · {(stats.bytes / 1024).toFixed(1)} / 64 KiB</small>}
+          </div>
+          {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
+          {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
+          <div className="dpm-tabs">
+            {(isRule ? ['edit', 'diff', 'preview'] : ['edit', 'diff']).map(tab =>
+              <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}
+          </div>
+          {mode === 'diff' ? <Difference t={t} doc={doc} latest={latest}/>
+            : mode === 'preview' ? <PromptPreview t={t} rules={doc.rules}/>
+            : isRule ? <RuleEditor {...{ t, doc, update, add, confirm }}/>
+            : <FileEditor {...{ t, doc, update }}/>}
+          <footer>
+            {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
+            <p>{t(latest ? 'rebaseQ' : isRule ? 'rulesNote' : 'fileNote')}</p>
+            <div className="dpm-line dpm-actions">
+              {latest ? <>
+                <Button onClick={() => confirm(t('discardQ'), t('useLatest'), () => acceptLatest(false))}>{t('useLatest')}</Button>
+                <Button variant="primary" onClick={() => acceptLatest(true)}>{t('rebase')}</Button>
+              </> : <>
+                {dirty && <Button onClick={discard}>{t('discard')}</Button>}
+                <Button variant="primary" disabled={!dirty || !!issue || conflict} onClick={submit}>
+                  {t(submit === save ? saveLabel : 'check')}
+                </Button>
+              </>}
+            </div>
+          </footer>
+        </article>
+      </fieldset>}
+    </div>
+    {question && <Confirm t={t} question={question} close={() => setQuestion(null)}/>}
+  </div>
+}
+
+export const inject = ['slots', 'locale', 'connection']
+export function apply(ctx) {
+  const memory = { draft: null }
+  ctx.effect(() => {
+    const guard = event => {
+      if (!memory.draft) return
+      event.preventDefault(); event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', guard)
+    return () => { window.removeEventListener('beforeunload', guard); memory.draft = null }
+  }, 'prompt-manager: guard unsaved drafts')
+  ctx.effect(() => ctx.locale.register(ID, dictionary), 'prompt-manager: dictionaries')
+  const t = ctx.locale.bind(ID)
+  async function call(endpoint, input) {
+    const result = await ctx.connection.rpc.call(CHANNEL, endpoint, input)
+    if (!result.ok) throw result.error
+    return result.value
+  }
+  ctx.effect(() => ctx.slots.inject('main', () => ctx.slots.register(
+    { name: 'main', key: ID, locale: ID }, props => <Page {...props} t={t} call={call} memory={memory}/>)), 'prompt-manager: panel')
+  ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register(
+    { name: 'sidebar.panellist', id: ID, order: 32, label: () => t('nav'), locale: ID },
+    ({ size }) => <Icon size={size}/>)), 'prompt-manager: sidebar')
+}

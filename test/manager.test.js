@@ -1,0 +1,195 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { apply } from '../lib/index.js'
+import { createManager, domainSpec, rpcHandler } from '../lib/manager.js'
+import { createTool } from '../lib/tool.js'
+import { CHANNEL } from '../lib/shared.js'
+
+const one = { id: 'first', name: '管理用名称', enabled: true, text: '  规则 {{cwd}}  ' }
+const two = { id: 'second', name: 'Rule 2', enabled: true, text: 'two\nlines' }
+const disabled = { id: 'off', name: 'disabled', enabled: false, text: 'never sent' }
+const full = { revision: 0, rules: [one, disabled, two] }
+const owner = { principal: { kind: 'owner' } }
+const sessionId = 'session-a'
+const file = { id: 'a'.repeat(64), text: '原文', version: 'v1', status: 'exists', path: 'AGENTS.md' }
+
+function setup() {
+  const log = []
+  let stored = structuredClone(domainSpec.global.initial)
+  const domain = { global: {
+    get: () => stored,
+    async set(value) {
+      await Promise.resolve()
+      stored = domainSpec.global.schema.parse(value)
+      log.push('set')
+    },
+  }, async close() { log.push('close') } }
+  const files = {
+    async list(session) { return { cwd: session, files: [file], projectIssue: null } },
+    async read(session, id) { assert.equal(session, sessionId); assert.equal(id, file.id); return file },
+    async preview(session, id, version, text) {
+      if (version !== file.version) throw Object.assign(new Error('stale'), { code: 'STALE_VERSION' })
+      return { before: (await files.read(session, id)).text, after: text }
+    },
+    async save(...args) { await files.preview(...args); log.push('file'); return { ...file, text: args[3], version: 'v2' } },
+  }
+  const ctx = {
+    sessions: { get: id => id === sessionId ? { id } : undefined },
+    workingDirectory: { host: () => undefined },
+    tools: { get: () => ({}) }, get: () => ({ resolve: () => ({ mode: 'danger-full-access' }) }),
+  }
+  const manager = createManager(domain, files)
+  const rpc = rpcHandler(manager)
+  const call = (name, args, peer = owner) => rpc(name, args, new AbortController().signal, peer)
+  const tool = createTool(ctx, manager)
+  const run = args => tool.execute(args, { agent: { id: sessionId } })
+  return { manager, domain, files, ctx, call, log, run, tool }
+}
+
+test('启动和卸载只持有一个普通系统段；无示例、无默认写入、按生命周期释放', async () => {
+  const { ctx, domain, log } = setup()
+  const registrations = {}, disposers = []
+  const capture = key => value => { registrations[key] = value; return () => { delete registrations[key] } }
+  ctx.effect = fn => disposers.push(fn())
+  ctx.storageDomain = { open: async spec => { assert.equal(spec, domainSpec); return domain } }
+  ctx.systemPrompt = { section: capture('section') }
+  ctx.connection = { rpc: { handle: (channel, handler) => { assert.equal(channel, CHANNEL); return capture('handler')(handler) } } }
+  ctx.tools.register = capture('tool')
+  await apply(ctx)
+  const { section, handler, tool } = registrations
+  assert.equal(tool.name, 'prompt_manager')
+  assert.equal(section.complete, undefined)
+  assert.equal(section.interpolate, false)
+  assert.equal(section.text(), '')
+  assert.deepEqual(log, [])
+  assert.equal((await handler('saveRules', full, undefined, owner)).ok, true)
+  assert.equal(section.text(), '规则 {{cwd}}\n\ntwo\nlines')
+  for (const dispose of disposers.reverse()) await dispose()
+  assert.deepEqual(registrations, {})
+  assert.deepEqual(log, ['set', 'close'])
+})
+
+test('所有项目只面向所有者页面，跨项目接口不接受任意路径或会话参数，Agent 不获得此权限', async () => {
+  const { files, manager, call, run } = setup()
+  const id = 'c'.repeat(64), workspaceId = 'other', target = { id, workspaceId }
+  const edit = { ...target, version: 'v2', text: 'draft' }
+  const workspaces = [{ workspaceId, title: '其他项目', path: '/other', files: [target] }]
+  const seen = []
+  files.listProjects = async () => { seen.push('list'); return workspaces }
+  files.read = async (...args) => { seen.push(args); return target }
+  files.preview = async (...args) => { seen.push(args); return {} }
+  files.save = async (...args) => { seen.push(args); return {} }
+  assert.deepEqual((await call('library', { sessionId: null })).value.workspaces, workspaces)
+  assert.equal((await call('list', { sessionId })).value.workspaces, undefined)
+  assert.equal((await run({ action: 'list' })).files.length, 1)
+  assert.deepEqual(seen, ['list'])
+  for (const [name, input] of [['library', { sessionId }], ['readProjectFile', target], ['previewProjectFile', edit], ['saveProjectFile', edit]]) {
+    assert.equal(manager.query[name], undefined)
+    assert.equal((await call(name, input, { principal: { kind: 'guest' } })).error.code, 'ACCESS_DENIED')
+    await assert.rejects(run({ action: name }), { code: 'INVALID_REQUEST' })
+    assert.equal((await call(name, { ...input, path: '/tmp' })).error.code, 'INVALID_REQUEST')
+    if (name !== 'library') {
+      assert.equal((await call(name, { ...input, sessionId })).error.code, 'INVALID_REQUEST')
+      assert.ok((await call(name, input)).ok)
+    }
+  }
+  assert.deepEqual(seen, ['list', [null, id, workspaceId], [null, id, 'v2', 'draft', workspaceId], [null, id, 'v2', 'draft', workspaceId]])
+  await assert.rejects(run({ action: 'read_file', ...target }), { code: 'INVALID_REQUEST' })
+  assert.equal((await call('previewFile', { sessionId, ...edit })).error.code, 'INVALID_REQUEST')
+  files.listProjects = async () => { throw new Error('registry unavailable') }
+  const degraded = await call('library', { sessionId })
+  assert.equal(degraded.value.registryError, true)
+  assert.deepEqual(degraded.value.workspaces, [])
+  assert.equal(degraded.value.files[0].id, file.id)
+})
+
+test('规则预览无副作用；排序、修改、全部关闭、清空及重启后准确恢复', async () => {
+  const { call, domain, files, log, manager } = setup()
+  const initial = await call('previewRules', full)
+  assert.deepEqual(initial.value, { before: '', after: '规则 {{cwd}}\n\ntwo\nlines' })
+  assert.equal(manager.prompt(), '')
+  assert.deepEqual(log, [])
+  const saved = await call('saveRules', full)
+  assert.equal(saved.value.revision, 1)
+  saved.value.rules[0].text = '修改响应不能改变存储'
+  assert.equal(createManager(domain, files).prompt(), initial.value.after)
+  await call('saveRules', { revision: 1, rules: [two, { ...one, text: 'new' }] })
+  assert.equal(manager.prompt(), 'two\nlines\n\nnew')
+  await call('saveRules', { revision: 2, rules: [disabled] })
+  assert.equal(manager.prompt(), '')
+  assert.deepEqual((await call('saveRules', { revision: 3, rules: [] })).value, { revision: 4, rules: [] })
+  assert.equal(createManager(domain, files).prompt(), '')
+})
+
+test('两个窗口并发保存只会提交一个版本，失败不会更新生效内容或阻塞队列', async () => {
+  const { call, manager, log, domain } = setup()
+  const results = await Promise.all([call('saveRules', full), call('saveRules', { revision: 0, rules: [] })])
+  assert.equal(results[0].ok, true)
+  assert.equal(results[1].error.code, 'STALE_RULES')
+  assert.deepEqual(log, ['set'])
+  const original = domain.global.set
+  domain.global.set = async () => { throw new Error('private data') }
+  const error = await call('saveRules', { revision: 1, rules: [] })
+  assert.equal(error.error.code, 'STORAGE_FAILED')
+  assert.ok(!JSON.stringify(error).includes('private data'))
+  assert.equal(manager.prompt(), '规则 {{cwd}}\n\ntwo\nlines')
+  domain.global.set = original
+  assert.equal((await call('saveRules', { revision: 1, rules: [] })).ok, true)
+  assert.equal(manager.prompt(), '')
+})
+
+test('拒绝无权调用、伪造字段和无效内容，规则预算按 UTF-8 字节计算', async () => {
+  const { call, log } = setup()
+  for (const peer of [null, {}, { principal: { kind: 'guest' } }]) {
+    for (const name of ['list', 'readFile', 'saveRules', 'saveFile']) assert.equal((await call(name, full, peer)).error.code, 'ACCESS_DENIED')
+  }
+  assert.equal((await call('__proto__', {})).error.code, 'INVALID_REQUEST')
+  for (const [rules, code] of [
+    [[one, one], 'DUPLICATE_ID'], [[{ ...one, name: '   ' }], 'RULE_NAME'], [[{ ...one, text: ' ' }], 'RULE_TEXT'],
+    [[{ ...one, text: '中'.repeat(22000) }], 'ACTIVE_LIMIT'], [[{ ...disabled, text: '中'.repeat(180000) }], 'TOTAL_LIMIT'],
+    [[{ ...one, enabled: 'false' }], 'INVALID_REQUEST'], [[{ ...one, text: 'a\0' }], 'INVALID_TEXT'],
+  ]) {
+    const input = { revision: 0, rules }
+    assert.equal(domainSpec.global.schema.safeParse(input).success, false)
+    for (const endpoint of ['saveRules', 'previewRules']) assert.equal((await call(endpoint, input)).error.code, code)
+  }
+  assert.equal((await call('saveFile', { sessionId, id: file.id, version: null, text: '', path: 'x' })).error.code, 'INVALID_REQUEST')
+  assert.deepEqual(log, [])
+})
+
+test('工具与页面共用只读和提案检查，建议按会话隔离，不能借工具保存或确认', async () => {
+  const { call, run, manager, log, ctx, tool } = setup()
+  const listing = await run({ action: 'list' })
+  assert.equal(listing.files[0].id, file.id)
+  assert.equal(listing.files[0].text, undefined)
+  const read = await run({ action: 'read_file', id: file.id })
+  assert.deepEqual(read, { ...(await call('readFile', { sessionId, id: file.id })).value, nextOffset: null })
+  const input = { id: file.id, version: 'v1', text: 'draft' }
+  const preview = await call('previewFile', { sessionId, ...input })
+  const suggested = await run({ action: 'propose_file', ...input })
+  assert.equal(preview.value.after.length, suggested.afterLength)
+  assert.equal(suggested.saved, false)
+  assert.equal((await call('list', { sessionId: 'b' })).value.suggestion, null)
+  const query = { sessionId, token: suggested.token }
+  assert.equal((await call('suggestion', query)).value.text, 'draft')
+  const stale = { ...input, version: 'v0' }
+  assert.equal((await call('previewFile', { sessionId, ...stale })).error.code, 'STALE_VERSION')
+  await assert.rejects(run({ action: 'propose_file', ...stale }), { code: 'STALE_VERSION' })
+  const replacement = await run({ action: 'propose_rules', ...full })
+  assert.equal((await call('suggestion', query)).error.code, 'STALE_PROPOSAL')
+  assert.deepEqual((await call('suggestion', { sessionId, token: replacement.token })).value.draft, full)
+  for (const args of [{ action: 'saveRules', ...full }, { action: 'saveFile', ...input }, { action: 'dismiss', ...query },
+    { action: 'propose_rules', ...full, confirm: true }, { action: 'list', sessionId: 'elsewhere' }]) {
+    await assert.rejects(run(args), { code: 'INVALID_REQUEST' })
+  }
+  assert.equal(manager.prompt(), '')
+  assert.deepEqual(log, [])
+  assert.equal((await call('saveFile', { sessionId, ...input })).value.text, 'draft')
+  await call('saveRules', full)
+  assert.equal((await call('suggestion', { sessionId, token: replacement.token })).error.code, 'STALE_RULES')
+  assert.equal((await run({ action: 'read_rule', id: 'first' })).text, one.text)
+  assert.deepEqual(log, ['file', 'set'])
+  await assert.rejects(tool.execute({ action: 'list' }, {}), { code: 'ACCESS_DENIED' })
+  ctx.get = () => ({ resolve: () => ({ mode: 'read-only' }) })
+  await assert.rejects(run({ action: 'list' }), { code: 'ACCESS_DENIED' })
+})

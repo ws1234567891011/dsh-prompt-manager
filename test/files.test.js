@@ -1,0 +1,364 @@
+import assert from 'node:assert/strict'
+import { link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import test from 'node:test'
+import { createFileService } from '../lib/files.js'
+
+const MiB = 1024 * 1024
+
+async function metadata(path) {
+  try {
+    const st = await lstat(path, { bigint: true })
+    const type = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'directory' : st.isFile() ? 'file' : 'other'
+    return { type, version: `${st.ino}:${st.mtimeNs}:${st.size}`, size: Number(st.size) }
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+}
+
+async function fixture(t) {
+  const base = await realpath(tmpdir())
+  const root = await mkdtemp(join(base, 'dsh-prompt-manager-test-'))
+  t.after(async () => {
+    assert.equal(dirname(resolve(root)), base)
+    assert.ok(root.startsWith(join(base, 'dsh-prompt-manager-test-')))
+    await rm(root, { recursive: true, force: true })
+  })
+  const homes = { dshHome: join(root, 'dsh'), agentsHome: join(root, 'shared') }
+  const repo = join(root, 'project')
+  const cwd = join(repo, '子目录')
+  await mkdir(cwd, { recursive: true })
+  await writeFile(join(repo, '.git'), 'gitdir: ../worktree')
+  const state = { cwd, remote: undefined, guards: [] }
+  const fs = {
+    lstat: metadata,
+    async resolve(path) {
+      return { displayPath: path, targetKey: 'opaque:' + path }
+    },
+    processPath: target => target.displayPath,
+    stat: target => metadata(target.displayPath),
+    async readBytes(target, signal, maxBytes) {
+      assert.equal(maxBytes, MiB)
+      const bytes = await readFile(target.displayPath)
+      if (bytes.length > maxBytes) throw Object.assign(new Error(), { code: 'FS_TOO_LARGE' })
+      return bytes
+    },
+    async writeBytes(target, bytes, guard) {
+      const path = target.displayPath
+      assert.ok(path.startsWith(root + (process.platform === 'win32' ? '\\' : '/')))
+      state.guards.push(guard)
+      await state.beforeWrite?.(path)
+      const info = await metadata(path)
+      if (guard.kind === 'createIfAbsent') {
+        if (info) throw Object.assign(new Error(), { code: 'FS_ALREADY_EXISTS' })
+        await mkdir(dirname(path), { recursive: true })
+      } else {
+        assert.equal(guard.kind, 'replaceIfVersion')
+        if (!info || info.version !== guard.version) throw Object.assign(new Error(), { code: 'FS_STALE_VERSION' })
+      }
+      await writeFile(path, bytes)
+      return { version: (await metadata(path)).version, operation: info ? 'update' : 'create' }
+    },
+  }
+  const ctx = {
+    fs,
+    sessions: { get: id => ['s', 'other'].includes(id) ? { id } : undefined },
+    workingDirectory: { get: () => state.cwd, host: () => state.remote },
+  }
+  return { root, homes, repo, cwd, state, ctx, service: createFileService(ctx, homes) }
+}
+
+test('两处全局与最近 .git 到工作目录的逐层默认候选；无标记时不向上开放', async t => {
+  const { service, homes, state, repo, cwd, root, ctx } = await fixture(t)
+  const result = await service.list('s')
+  assert.equal(result.cwd, cwd)
+  assert.equal(result.projectRoot, repo)
+  assert.equal(result.projectIssue, null)
+  const names = ['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md']
+  assert.deepEqual(result.files.map(f => f.path), [
+    join(homes.dshHome, 'AGENTS.md'), join(homes.agentsHome, 'AGENTS.md'),
+    ...[repo, cwd].flatMap(dir => names.map(name => join(dir, name))),
+  ])
+  assert.ok(result.files.every(f => f.status === 'missing'))
+  state.cwd = root
+  ctx.fs.lstat = path => path.endsWith('.git') ? undefined : metadata(path)
+  const unmarked = await service.list('s')
+  assert.equal(unmarked.projectRoot, root)
+  assert.equal(unmarked.files.length, 6)
+})
+
+test('缺失、不可用或远程会话只开放本机全局；根标记读取失败不越级', async t => {
+  const { service, state, ctx, cwd } = await fixture(t)
+  async function globalsOnly(id, reason) {
+    const result = await service.list(id)
+    assert.equal(result.projectIssue, reason)
+    assert.equal(result.cwd, null)
+    assert.equal(result.projectRoot, null)
+    assert.equal(result.files.length, 2)
+    assert.ok(result.files.every(f => f.scope === 'global'))
+  }
+  await globalsOnly(null, 'no-session')
+  await globalsOnly('closed', 'unavailable')
+  state.remote = { id: 'remote', cwd }
+  await globalsOnly('s', 'remote')
+  state.remote = undefined
+  ctx.fs.lstat = path => {
+    if (path === join(cwd, '.git')) throw Object.assign(new Error(), { code: 'FS_PERMISSION_DENIED' })
+    return metadata(path)
+  }
+  await globalsOnly('s', 'unavailable')
+})
+
+test('预览不创建全局目录；首次写入和后续保存都有版本保护，id 稳定', async t => {
+  const { service, state } = await fixture(t)
+  const [file] = (await service.list(null)).files
+  assert.deepEqual(await service.read(null, file.id), { ...file, text: '', version: null })
+  assert.deepEqual(await service.preview(null, file.id, null, '规则\r\n'), { before: '', after: '规则\n' })
+  assert.equal(await metadata(file.directory), undefined)
+  const first = await service.save(null, file.id, null, '规则\r\n')
+  assert.equal(first.size, 7)
+  assert.equal(first.status, 'exists')
+  assert.deepEqual(await service.read('s', file.id), first)
+  const second = await service.save(null, file.id, first.version, '新规则')
+  assert.deepEqual(await service.read(null, file.id), second)
+  assert.deepEqual(state.guards, [{ kind: 'createIfAbsent' }, { kind: 'replaceIfVersion', version: first.version }])
+  await assert.rejects(service.preview(null, file.id, first.version, ''), { code: 'STALE_VERSION' })
+  await assert.rejects(service.save(null, file.id, null, ''), { code: 'STALE_VERSION' })
+})
+
+test('保留 BOM、CRLF 和混合换行，不增删结尾换行', async t => {
+  const { service } = await fixture(t)
+  const file = (await service.list('s')).files.at(-1)
+  await writeFile(file.path, '\uFEFF第一行\r\n二\n三\r四')
+  const opened = await service.read('s', file.id)
+  assert.equal(opened.text, '第一行\n二\n三\n四')
+  const next = await service.save('s', file.id, opened.version, '甲\n乙\n丙\n丁\n')
+  assert.equal(await readFile(file.path, 'utf8'), '\uFEFF甲\r\n乙\n丙\r丁\r\n')
+  assert.deepEqual(await service.read('s', file.id), next)
+})
+
+test('拒绝伪造的路径和切换会话、目录或项目根前的 id', async t => {
+  const { cwd, repo, service, state } = await fixture(t)
+  const file = (await service.list('s')).files[2]
+  for (const id of [file.path, '../AGENTS.md', '', null, {}]) {
+    await assert.rejects(service.read('s', id), { code: 'INVALID_FILE' })
+  }
+  await assert.rejects(service.save('other', file.id, null, 'x'), { code: 'INVALID_FILE' })
+  state.cwd = repo
+  await assert.rejects(service.read('s', file.id), { code: 'INVALID_FILE' })
+  state.cwd = cwd
+  await mkdir(join(cwd, '.git'))
+  await assert.rejects(service.save('s', file.id, null, 'x'), { code: 'INVALID_FILE' })
+  assert.equal(state.guards.length, 0)
+})
+
+test('拒绝目录、链接、硬链接及规范化后越界的目标', async t => {
+  const { service, homes, root, ctx, state } = await fixture(t)
+  const [global, , a, b, c] = (await service.list('s')).files
+  const outside = join(root, 'outside')
+  await mkdir(outside)
+  await symlink(outside, homes.dshHome, process.platform === 'win32' ? 'junction' : 'dir')
+  await mkdir(a.path)
+  await writeFile(b.path, 'original')
+  await link(b.path, join(outside, 'copy'))
+  ctx.fs.processPath = target => target.displayPath === c.path ? join(outside, c.name) : target.displayPath
+  const listed = await service.list('s')
+  for (const file of [global, a, b, c]) {
+    const code = file === a ? 'NOT_FILE' : 'UNSAFE_PATH'
+    assert.equal(listed.files.find(f => f.id === file.id).reason, code)
+    await assert.rejects(service.save('s', file.id, null, 'x'), { code })
+  }
+  assert.deepEqual(state.guards, [])
+})
+
+test('严格拒绝损坏的 UTF-8、空字符、孤立代理项及超限的文件与提案', async t => {
+  const { service, state } = await fixture(t)
+  const [global, , file] = (await service.list('s')).files
+  for (const bytes of [Buffer.from([0xff]), Buffer.from([0x61, 0, 0x62])]) {
+    await writeFile(file.path, bytes)
+    await assert.rejects(service.read('s', file.id), { code: 'INVALID_TEXT' })
+  }
+  await writeFile(file.path, Buffer.alloc(MiB + 1))
+  await assert.rejects(service.read('s', file.id), { code: 'TOO_LARGE' })
+  for (const text of ['\ud800', 'a\0', 1]) {
+    await assert.rejects(service.preview(null, global.id, null, text), { code: 'INVALID_TEXT' })
+  }
+  await assert.rejects(service.save(null, global.id, null, '中'.repeat(MiB / 2)), { code: 'TOO_LARGE' })
+  assert.equal(state.guards.length, 0)
+})
+
+test('读取期间变化以及发布时的并发创建、覆盖均报冲突，不覆盖新内容', async t => {
+  const { service, ctx, state } = await fixture(t)
+  const file = (await service.list('s')).files[2]
+  state.beforeWrite = path => writeFile(path, 'external')
+  await assert.rejects(service.save('s', file.id, null, 'mine'), { code: 'STALE_VERSION' })
+  const opened = await service.read('s', file.id)
+  state.beforeWrite = path => writeFile(path, 'external replacement')
+  await assert.rejects(service.save('s', file.id, opened.version, 'mine'), { code: 'STALE_VERSION' })
+  assert.equal(await readFile(file.path, 'utf8'), 'external replacement')
+  const rawRead = ctx.fs.readBytes
+  ctx.fs.readBytes = async (...args) => {
+    const data = await rawRead(...args)
+    await writeFile(file.path, 'changed during read')
+    return data
+  }
+  await assert.rejects(service.read('s', file.id), { code: 'STALE_VERSION' })
+})
+
+async function projectsFixture(t) {
+  const local = await fixture(t)
+  const { ctx, cwd, repo, homes, root } = local
+  const inactive = join(root, 'inactive')
+  await mkdir(join(inactive, '.git'), { recursive: true })
+  await mkdir(join(homes.dshHome, '.git'), { recursive: true })
+  const registry = new Map([
+    ['quiet', { id: 'quiet', path: inactive, title: '同名', sessionIds: [] }],
+    ['lost', { id: 'lost', path: join(root, 'missing'), title: '已迁移' }],
+    ['s', { id: 's', path: cwd, title: '同名' }],
+    ['root', { id: 'root', path: repo, title: '仓库根目录' }],
+    ['home', { id: 'home', path: homes.dshHome, title: '全局位置' }],
+  ])
+  ctx.workspaceRegistry = { list: () => [...registry.values()], get: id => registry.get(id) }
+  return { ...local, inactive, registry }
+}
+
+test('所有登记工作区按顺序列出，仅探测元数据，包含同名、无会话和失效项', async t => {
+  const { service, ctx, registry, state, repo, cwd, homes, inactive } = await projectsFixture(t)
+  state.remote = { id: 'remote', cwd }
+  await writeFile(join(inactive, 'AGENTS.md'), '本机')
+  let reads = 0
+  ctx.fs.readBytes = async () => { reads++; throw new Error('no content') }
+  const result = await service.listProjects('s')
+  assert.deepEqual(result.map(p => p.workspaceId), [...registry.keys()])
+  assert.deepEqual(result, await service.listProjects('closed'))
+  assert.deepEqual(result, await service.listProjects(null))
+  const [quiet, lost, nested, root, home] = result
+  assert.equal(quiet.title, nested.title)
+  assert.equal(quiet.projectRoot, inactive)
+  assert.equal(quiet.projectIssue, null)
+  assert.equal(quiet.files.length, 4)
+  assert.equal(quiet.files[0].size, 6)
+  assert.equal(quiet.files[0].status, 'exists')
+  assert.deepEqual(lost, { workspaceId: 'lost', title: '已迁移', path: registry.get('lost').path,
+    projectRoot: null, projectIssue: 'unavailable', files: [] })
+  assert.equal(nested.projectRoot, repo)
+  assert.equal(nested.path, cwd)
+  assert.equal(nested.files.length, 8)
+  assert.equal(root.files.length, 4)
+  assert.equal(home.files.length, 3)
+  assert.ok(!home.files.some(f => f.path === join(homes.dshHome, 'AGENTS.md')))
+  for (const project of result) {
+    for (const file of project.files) {
+      assert.equal(file.scope, 'project')
+      assert.equal(file.workspaceId, project.workspaceId)
+      assert.equal(file.workspaceTitle, project.title)
+      assert.equal('text' in file, false)
+    }
+  }
+  assert.equal(reads, 0)
+})
+
+test('即使同名、同一物理文件或工作区与会话 ID 相同，也不能混用文件 ID', async t => {
+  const { service, state } = await projectsFixture(t)
+  const [quiet, , nested, root] = await service.listProjects('s')
+  const [global, , sessionFile] = (await service.list('s')).files
+  const file = nested.files[0]
+  assert.equal(file.path, sessionFile.path)
+  assert.equal(file.path, root.files[0].path)
+  assert.equal(new Set([file.id, sessionFile.id, root.files[0].id]).size, 3)
+  await assert.rejects(service.read('s', file.id), { code: 'INVALID_FILE' })
+  await assert.rejects(service.preview('s', file.id, null, 'x', 'root'), { code: 'INVALID_FILE' })
+  for (const id of [global.id, sessionFile.id, quiet.files[0].id, root.files[0].id]) {
+    await assert.rejects(service.save('s', id, null, 'x', 's'), { code: 'INVALID_FILE' })
+  }
+  for (const id of ['unknown', '', null, {}]) {
+    await assert.rejects(service.read('s', global.id, id), { code: 'INVALID_FILE' })
+  }
+  assert.equal(state.guards.length, 0)
+})
+
+test('已关闭或远程会话下仍可预览和保存非活动项目，并拒绝外部修改冲突', async t => {
+  const { service, state, registry } = await projectsFixture(t)
+  const [quiet] = await service.listProjects(null)
+  const file = quiet.files[0]
+  const opened = await service.read('closed', file.id, 'quiet')
+  assert.equal(opened.version, null)
+  assert.deepEqual(await service.preview(null, file.id, null, '你好', 'quiet'), { before: '', after: '你好' })
+  assert.equal(await metadata(file.path), undefined)
+  state.remote = { id: 'far', cwd: '/remote' }
+  const saved = await service.save('s', file.id, null, '本地', 'quiet')
+  assert.deepEqual(saved, await service.read(null, file.id, 'quiet'))
+  registry.get('quiet').title = '改名不影响文件身份'
+  const updated = await service.save('closed', file.id, saved.version, '更新规则', 'quiet')
+  assert.equal(updated.workspaceTitle, registry.get('quiet').title)
+  assert.equal(updated.id, file.id)
+  await writeFile(file.path, 'external edit')
+  await assert.rejects(service.save(null, file.id, updated.version, '覆盖', 'quiet'), { code: 'STALE_VERSION' })
+  assert.equal(await readFile(file.path, 'utf8'), 'external edit')
+})
+
+test('工作区迁移、失效、路径被重定向或注册撤销时旧 ID 失效', async t => {
+  const { service, root, inactive, repo, registry, state } = await projectsFixture(t)
+  const [quiet] = await service.listProjects(null)
+  const id = quiet.files[0].id
+  const entry = registry.get('quiet')
+  const denied = () => assert.rejects(service.save('s', id, null, 'x', 'quiet'), { code: 'INVALID_FILE' })
+  entry.path = repo
+  await denied()
+  entry.path = inactive
+  const moved = join(root, 'moved')
+  assert.equal(inactive, join(root, 'inactive'))
+  assert.equal(dirname(resolve(moved)), root)
+  await rename(inactive, moved)
+  await denied()
+  await symlink(moved, inactive, process.platform === 'win32' ? 'junction' : 'dir')
+  await denied()
+  assert.equal((await service.listProjects(null))[0].projectIssue, 'unavailable')
+  registry.delete('quiet')
+  await denied()
+  assert.equal(state.guards.length, 0)
+})
+
+test('读写中途撤销登记不能继续发布或回传内容', async t => {
+  const { service, registry, ctx, state } = await projectsFixture(t)
+  const [quiet] = await service.listProjects(null)
+  const file = quiet.files[0]
+  const saved = await service.save(null, file.id, null, '原文', 'quiet')
+  const read = ctx.fs.readBytes
+  const entry = registry.get('quiet')
+  ctx.fs.readBytes = async (...args) => {
+    const bytes = await read(...args)
+    registry.delete('quiet')
+    return bytes
+  }
+  await assert.rejects(service.read(null, file.id, 'quiet'), { code: 'INVALID_FILE' })
+  registry.set('quiet', entry)
+  await assert.rejects(service.save(null, file.id, saved.version, '新文', 'quiet'), { code: 'INVALID_FILE' })
+  assert.equal(state.guards.length, 1)
+  assert.equal(await readFile(file.path, 'utf8'), '原文')
+})
+
+test('项目枚举并发有界且支持中途取消', async t => {
+  const { service, registry, ctx, root } = await projectsFixture(t)
+  for (let i = 0; i < 12; i++) {
+    const id = String(i)
+    registry.set(id, { id, path: join(root, id), title: id })
+  }
+  let active = 0
+  let peak = 0
+  ctx.fs.lstat = async path => {
+    peak = Math.max(peak, ++active)
+    try { return await metadata(path) } finally { active-- }
+  }
+  const projects = await service.listProjects(null)
+  assert.equal(projects.length, registry.size)
+  assert.ok(peak > 1 && peak <= 4)
+  const cancel = new AbortController()
+  ctx.fs.lstat = async path => {
+    cancel.abort()
+    return metadata(path)
+  }
+  await assert.rejects(service.listProjects(null, cancel.signal), { name: 'AbortError' })
+  await assert.rejects(service.listProjects(null, cancel.signal), { name: 'AbortError' })
+})

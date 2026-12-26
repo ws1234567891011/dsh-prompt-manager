@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Prompt manager",
+    "description": "Open Prompts to search all registered projects by name, path or file name and edit instruction files such as AGENTS.md. Manage global files and custom system rules separately. Rules apply at the next assembly except in exclusive presets. DSH loads files separately. Disabling this plugin does not undo file edits."
+  }
+}

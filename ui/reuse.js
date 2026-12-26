@@ -1,0 +1,172 @@
+import { compare, fileEndpoint, fileTarget, pathKey, projectGroups, targetIssue } from './model.js'
+
+export const reuseLabels = {
+  reuse: ['对比复用', 'Compare & reuse'],
+  reuseFrom: ['来源项目或全局目录', 'Source project or global files'],
+  reuseChoose: ['请选择…', 'Select…'],
+  reuseSource: ['来源文件（只读）', 'Source file (read-only)'],
+  reuseReload: ['重新读取来源', 'Reload source'],
+  reuseTarget: ['目标草稿', 'Target draft'],
+  reuseEmpty: ['没有可读取的已有文件。', 'No existing files are available to read.'],
+  reuseSame: ['来源和目标是同一个文件，请另选来源。', 'Source and target are the same file. Choose another source.'],
+  reuseEqual: ['来源与当前草稿的内容相同。', 'The source matches the current draft.'],
+  reuseBlank: ['来源没有正文，不能用于追加或替换。', 'The source is blank and cannot be appended or used as a replacement.'],
+  reuseLost: ['来源已移除或不可用，请重新选择。', 'The source was removed or is unavailable. Choose another file.'],
+  reuseChanged: ['来源已更改，草稿未变。请重新读取并核对差异。', 'The source changed. Your draft is intact. Reload and review the changes.'],
+  reuseCompare: ['目标草稿 → 来源文件', 'Target draft → source file'],
+  reuseStats: ['新增 {add} 行，删除 {del} 行', '{add} lines added, {del} removed'],
+  reusePosition: ['第 {index} / {total} 处差异', 'Change {index} of {total}'],
+  reusePrev: ['上一处差异', 'Previous change'], reuseNext: ['下一处差异', 'Next change'],
+  reuseLarge: ['内容过长或差异过多，已改为分页对照，不统计行数。', 'Too much text or too many changes for line counts. Compare the pages below.'],
+  reusePage: ['第 {index} / {total} 页', 'Page {index} of {total}'],
+  reusePrevPage: ['上一页', 'Previous page'], reuseNextPage: ['下一页', 'Next page'],
+  reuseAppend: ['追加到草稿', 'Append to draft'], reuseReplace: ['替换草稿', 'Replace draft'],
+  reuseLong: ['追加后将超过 1 MiB，无法追加。', 'Appending would exceed 1 MiB.'],
+  reuseQuestion: ['用来源全文替换目标草稿，包括尚未保存的修改？不会写入磁盘。', 'Replace the entire target draft, including unsaved edits, with the source text? Neither file will be written.'],
+  reuseAppendDone: ['已追加到目标草稿，尚未保存。', 'Appended to the target draft. Not saved.'],
+  reuseReplaceDone: ['已替换目标草稿，尚未保存。', 'Replaced the target draft. Not saved.'],
+  reuseUndo: ['撤销上次复用', 'Undo last reuse'], reuseUndone: ['已还原复用前的草稿。', 'Previous draft restored.'],
+  reuseNote: ['只修改目标草稿。可在此撤销上一次复用，返回编辑后再检查和保存。', 'Only the target draft changes. Undo the last reuse here, or return to the editor to review and save.'],
+  reuseReturn: ['返回编辑', 'Back to editor'],
+}
+
+const limit = 1024 * 1024
+const matches = (a, b) => a.id === b.id && a.workspaceId === b.workspaceId && a.scope === b.scope && a.path === b.path
+
+// Workspace-specific IDs can refer to the same shared ancestor on disk.
+export function sameFile(a, b) {
+  return a.id === b.id || pathKey(a.path) === pathKey(b.path)
+}
+
+export function reuseGroups(listing, sessionId) {
+  const global = { key: 'global', files: listing.files.filter(file => file.scope === 'global' && !file.workspaceId) }
+  return [global, ...projectGroups(listing)].flatMap(group => {
+    if (group.projectIssue || (group.current && !group.workspaceId && !sessionId)) return []
+    const files = group.files.filter(file => file.status === 'exists' && file.workspaceId === group.workspaceId &&
+      (group.key === 'global' || file.scope === 'project'))
+    return files.length ? [{ ...group, files }] : []
+  })
+}
+
+export function reuseTargetIssue(doc, listing, sessionId) {
+  if (doc?.kind !== 'file' || !doc.editing || !listing) return 'INVALID_FILE'
+  const issue = targetIssue(doc, listing, sessionId)
+  if (issue) return issue
+  const { file } = doc
+  const group = file.workspaceId ? listing.workspaces.find(g => g.workspaceId === file.workspaceId) : listing
+  if (file.scope === 'project' && (group?.projectIssue || (!file.workspaceId && !sessionId))) return 'INVALID_FILE'
+  const entry = group?.files.find(item => matches(item, file))
+  if (!entry || entry.status === 'unavailable') return 'INVALID_FILE'
+  return entry.status === (file.version === null ? 'missing' : 'exists') ? null : 'STALE_VERSION'
+}
+
+// Background probes for other projects must not reset this comparison.
+export function sourceKey(file) {
+  return file && JSON.stringify([file.workspaceId, file.scope, file.id, file.path, file.status])
+}
+
+function textIssue(text) {
+  if (typeof text !== 'string' || text.includes('\0') || !text.isWellFormed()) return 'INVALID_TEXT'
+  return text.length > limit || new TextEncoder().encode(text).length > limit ? 'TOO_LARGE' : null
+}
+
+// Both the preview and the final version check resolve an ID through the library.
+// A late success or error must not affect a different selection or an unmounted editor.
+export function createReuseReader() {
+  let sequence = 0
+  return {
+    cancel() { sequence++ },
+    async read({ doc, listing, sessionId, call }, id, preview) {
+      const ticket = ++sequence
+      const issue = reuseTargetIssue(doc, listing, sessionId)
+      if (issue) return { error: issue }
+      const file = reuseGroups(listing, sessionId).flatMap(group => group.files).find(item => item.id === id)
+      if (!file || (preview && !matches(preview, file))) return { error: 'reuseLost' }
+      if (sameFile(doc.file, file)) return { error: 'reuseSame' }
+      try {
+        const value = await call(fileEndpoint('read', file), fileTarget(file, sessionId))
+        if (sequence !== ticket) return null
+        if (!value || !matches(value, file) || value.status !== 'exists' || typeof value.version !== 'string' || !value.version) {
+          return { error: 'reuseLost' }
+        }
+        if (preview && (value.version !== preview.version || value.text !== preview.text)) return { error: 'reuseChanged' }
+        const error = textIssue(value.text)
+        return error ? { error } : { file: value }
+      } catch (err) {
+        if (sequence !== ticket) return null
+        const known = ['INVALID_FILE', 'UNSAFE_PATH', 'NOT_FILE', 'TOO_LARGE', 'INVALID_TEXT', 'ACCESS_DENIED', 'IO_ERROR', 'CANCELLED']
+        return { error: err?.code === 'STALE_VERSION' ? 'reuseChanged' : known.includes(err?.code) ? err.code : 'INTERNAL' }
+      }
+    },
+  }
+}
+
+// Keep user whitespace verbatim. Add only the missing newline(s) for a Markdown paragraph break.
+function appendText(before, after) {
+  if (!before || before.endsWith('\n\n') || after.startsWith('\n\n')) return before + after
+  const count = Number(before.endsWith('\n')) + Number(after.startsWith('\n'))
+  return before + '\n'.repeat(2 - count) + after
+}
+
+export function reusePlan(doc, source) {
+  if (doc?.kind !== 'file' || !doc.editing || source?.status !== 'exists') return { issue: 'INVALID_FILE' }
+  if (sameFile(doc.file, source)) return { issue: 'reuseSame' }
+  if (doc.text === source.text) return { issue: 'reuseEqual' }
+  const issue = textIssue(source.text)
+  if (issue) return { issue }
+  if (!source.text.trim()) return { issue: 'reuseBlank' }
+  const append = appendText(doc.text, source.text)
+  const problem = textIssue(append)
+  return { append: problem ? null : append, appendIssue: problem === 'TOO_LARGE' ? 'reuseLong' : problem, replace: source.text }
+}
+
+export function reuseChange(doc, source, action, confirmed = false) {
+  if (action !== 'append' && !(action === 'replace' && confirmed === true)) return null
+  const text = reusePlan(doc, source)[action]
+  if (typeof text !== 'string') return null
+  return { before: doc, after: { ...doc, text }, sourceId: source.id, sourceVersion: source.version, action }
+}
+
+export function undoReuse(doc, change) {
+  return change && change.after === doc ? change.before : null
+}
+
+function lineCount(text) {
+  if (!text) return 0
+  let count = text.endsWith('\n') ? 0 : 1
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') count++
+  return count
+}
+
+export function reuseDifference(target, source) {
+  if (target === source) return { parts: [], add: 0, del: 0, total: 0 }
+  if (target.length + source.length > 300000 || lineCount(target) + lineCount(source) > 30000) return null
+  const parts = compare(target, source)
+  if (!parts) return null
+  const result = { add: 0, del: 0, total: 0 }
+  result.parts = parts.map(({ kind, text }, index) => {
+    if (kind === 'context') return { kind, text }
+    result[kind] += lineCount(text)
+    const start = index === 0 || parts[index - 1].kind === 'context'
+    if (start) result.total++
+    return { kind, text, hunk: result.total - 1, start }
+  })
+  return result
+}
+
+// Bound the rendered text even for a file consisting entirely of line breaks.
+export function reusePages(text) {
+  const pages = []
+  const size = 8192
+  let offset = 0
+  while (text.length - offset > size) {
+    const chunk = text.slice(offset, offset + size)
+    const newline = chunk.lastIndexOf('\n')
+    let end = offset + (newline >= size / 2 ? newline + 1 : size)
+    if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--
+    pages.push(text.slice(offset, end))
+    offset = end
+  }
+  pages.push(text.slice(offset))
+  return pages
+}

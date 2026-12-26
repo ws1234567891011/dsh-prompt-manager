@@ -1,0 +1,199 @@
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Button } from './components.jsx'
+import { createReuseReader, reuseChange, reuseDifference, reuseGroups, reusePages, reusePlan,
+  reuseTargetIssue, sameFile, undoReuse } from './reuse.js'
+import style from './reuse.css'
+
+function TextPages({ text, label, t }) {
+  const pages = useMemo(() => reusePages(text), [text])
+  const [page, setPage] = useState(0)
+  useLayoutEffect(() => { setPage(0) }, [text])
+  const current = Math.min(page, pages.length - 1)
+  return <div className="dpm-reuse-pages">
+    <div className="dpm-line"><strong>{label}</strong><span className="dpm-flex"/>
+      {pages.length > 1 && <>
+        <Button disabled={current === 0} onClick={() => setPage(current - 1)}>{t('reusePrevPage')}</Button>
+        <small aria-live="polite">{t('reusePage', { index: current + 1, total: pages.length })}</small>
+        <Button disabled={current === pages.length - 1} onClick={() => setPage(current + 1)}>{t('reuseNextPage')}</Button>
+      </>}
+    </div>
+    <pre key={current} tabIndex={0} aria-label={label}>{pages[current]}</pre>
+  </div>
+}
+
+function Comparison({ target, source, t }) {
+  const diff = useMemo(() => reuseDifference(target, source), [target, source])
+  const [index, setIndex] = useState(0)
+  const view = useRef(null), mark = useRef(null)
+  useLayoutEffect(() => { setIndex(0) }, [diff])
+  useLayoutEffect(() => {
+    if (!view.current || !mark.current) return
+    // Only scroll this preview; keep the source selector and keyboard focus in place.
+    const box = view.current
+    box.scrollTop += mark.current.getBoundingClientRect().top - box.getBoundingClientRect().top - 32
+  }, [diff, index])
+  if (!diff) return <>
+    <p>{t('reuseLarge')}</p>
+    <div className="dpm-reuse-fallback">
+      <TextPages label={t('reuseTarget')} text={target} t={t}/>
+      <TextPages label={t('reuseSource')} text={source} t={t}/>
+    </div>
+  </>
+  if (!diff.total) return null
+  return <>
+    <div className="dpm-line">
+      <strong>{t('reuseCompare')}</strong>
+      <span>{t('reuseStats', { add: diff.add, del: diff.del })}</span><span className="dpm-flex"/>
+      <Button icon="up" label={t('reusePrev')} disabled={diff.total < 2}
+        onClick={() => setIndex((index + diff.total - 1) % diff.total)}/>
+      <span aria-live="polite">{t('reusePosition', { index: index + 1, total: diff.total })}</span>
+      <Button icon="down" label={t('reuseNext')} disabled={diff.total < 2}
+        onClick={() => setIndex((index + 1) % diff.total)}/>
+    </div>
+    <pre className="dpm-diff" ref={view} tabIndex={0} aria-label={t('reuseCompare')}>
+      {diff.parts.map(({ kind, text, start, hunk }, i) =>
+        <span key={i} className={kind} data-current={index === hunk} ref={start && index === hunk ? mark : null}>
+          <b>{kind === 'add' ? '+' : kind === 'del' ? '−' : ' '}</b>
+          <span>{text.replace(/\n$/, '')}{!text.endsWith('\n') && kind !== 'context' && <em> ↵ {t('newline')}</em>}</span>
+        </span>)}
+    </pre>
+  </>
+}
+
+function ConfirmReplace({ target, source, t, close, accept }) {
+  const dialog = useRef(null)
+  useLayoutEffect(() => {
+    const node = dialog.current
+    node.showModal()
+    return () => node.close()
+  }, [])
+  return <dialog className="dpm-confirm" ref={dialog} aria-label={t('reuseReplace')} onCancel={close}>
+    <p>{t('reuseQuestion')}</p>
+    <p>{t('reuseSource')}<bdi dir="ltr">{source}</bdi></p>
+    <p>{t('reuseTarget')}<bdi dir="ltr">{target}</bdi></p>
+    <div className="dpm-line">
+      <Button onClick={close}>{t('cancel')}</Button>
+      <Button variant="danger" onClick={accept}>{t('reuseReplace')}</Button>
+    </div>
+  </dialog>
+}
+
+export function Reuse(props) {
+  const { doc, sessionId } = props
+  const file = doc.file
+  const key = JSON.stringify([sessionId, doc.sessionId, file.workspaceId, file.id, file.path, file.version])
+  return <ReuseEditor key={key} {...props}/>
+}
+
+import { sourceKey } from './reuse.js'
+
+function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
+  const groups = useMemo(() => reuseGroups(listing, sessionId), [listing, sessionId])
+  const [reader] = useState(createReuseReader)
+  const [groupKey, setGroupKey] = useState('')
+  const [id, setId] = useState('')
+  const [source, setSource] = useState(null)
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState(null)
+  const [notice, setNotice] = useState(null)
+  const [question, setQuestion] = useState(false)
+  const [change, setChange] = useState(null)
+  const group = groups.find(item => item.key === groupKey)
+  const selected = group?.files.find(item => item.id === id)
+  const issue = reuseTargetIssue(doc, listing, sessionId)
+  const invalid = issue || (id && !selected ? 'reuseLost' : selected && sameFile(doc.file, selected) ? 'reuseSame' : null)
+  const plan = useMemo(() => source && reusePlan(doc, source), [doc, source])
+  const previous = undoReuse(doc, change)
+  const appended = previous && change.action === 'append' && change.sourceId === source?.id && change.sourceVersion === source?.version
+  const ready = !invalid && !pending && source && source.id === selected?.id && !plan.issue
+
+  useLayoutEffect(() => {
+    setPending(false); setQuestion(false)
+    return () => reader.cancel()
+  }, [reader, doc])
+  const selectedKey = sourceKey(selected)
+  useLayoutEffect(() => {
+    if (!id || (!invalid && selectedKey === sourceKey(source ?? selected))) return
+    reader.cancel(); setPending(false); setQuestion(false); setSource(null); setError(null)
+  }, [reader, id, invalid, selectedKey, source])
+
+  function reset() {
+    reader.cancel(); setId(''); setSource(null); setError(null); setPending(false); setNotice(null); setQuestion(false)
+  }
+  async function read(nextId, action, confirmed = false) {
+    setQuestion(false); setError(null); setNotice(null); setPending(true)
+    if (!action) setSource(null)
+    const result = await reader.read({ doc, listing, sessionId, call }, nextId, action ? source : null)
+    if (!result) return
+    setPending(false)
+    if (result.error) { setSource(null); setError(result.error); return }
+    setSource(result.file)
+    if (!action) return
+    const next = reuseChange(doc, result.file, action, confirmed)
+    if (!next || !update(next.after)) return
+    setChange(next)
+    setNotice(action === 'append' ? 'reuseAppendDone' : 'reuseReplaceDone')
+  }
+  function undo() {
+    if (!previous || issue || pending) return
+    if (!update(previous)) return
+    setChange(null); setNotice('reuseUndone')
+  }
+
+  return <section className="dpm-reuse" aria-label={t('reuse')} onKeyDown={event => {
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
+      event.preventDefault(); event.stopPropagation()
+    }
+  }}>
+    <style>{style}</style>
+    <div className="dpm-line">
+      <strong>{t('reuseTarget')}</strong><bdi dir="ltr" className="dpm-flex">{doc.file.path}</bdi>
+      <Button icon="back" onClick={() => { reader.cancel(); onClose() }}>{t('reuseReturn')}</Button>
+    </div>
+    <div className="dpm-reuse-pick">
+      <label>{t('reuseFrom')}
+        <select value={group?.key ?? ''} disabled={!groups.length || !!issue}
+          onChange={event => { reset(); setGroupKey(event.target.value) }}>
+          <option value="">{t('reuseChoose')}</option>
+          {groups.map(item => <option value={item.key} key={item.key}>
+            {item.key === 'global' ? t('global') : [item.current && t('current'), item.title, item.path].filter(Boolean).join(' · ')}
+          </option>)}
+        </select>
+      </label>
+      <label>{t('reuseSource')}
+        <select value={selected?.id ?? ''} disabled={!group || !!issue} onChange={event => {
+          const value = event.target.value
+          reset(); setId(value)
+          if (value) void read(value)
+        }}>
+          <option value="">{t('reuseChoose')}</option>
+          {group?.files.map(item => <option value={item.id} key={item.id}>{item.path}</option>)}
+        </select>
+      </label>
+      <Button label={t('reuseReload')} icon="refresh" disabled={!selected || !!invalid || pending} onClick={() => read(id)}/>
+    </div>
+    {selected && <bdi dir="ltr">{selected.path}</bdi>}
+    {!groups.length && <p>{t('reuseEmpty')}</p>}
+    {pending && <div role="status" className="dpm-loading"><progress aria-label={t('loading')}/>{t('loading')}</div>}
+    {(invalid || error) && <div className="dpm-message error" role="alert">{t(invalid || error)}</div>}
+    {!invalid && !source && !pending && selected && <div className="dpm-line">
+      <Button onClick={() => read(id)}>{t('reuseReload')}</Button>
+    </div>}
+    {notice && <div className="dpm-message ok" role="status">{t(notice)}</div>}
+    {!invalid && source && <>
+      {plan.issue && <p role="status">{t(plan.issue)}</p>}
+      {(!plan.issue || plan.issue === 'reuseBlank') && <Comparison target={doc.text} source={source.text} t={t}/>}
+      {plan.appendIssue && <p className="dpm-red">{t(plan.appendIssue)}</p>}
+    </>}
+    <p>{t('reuseNote')}</p>
+    <div className="dpm-line">
+      {previous && <Button disabled={!!issue || pending} onClick={undo}>{t('reuseUndo')}</Button>}
+      <span className="dpm-flex"/>
+      <Button disabled={!ready} onClick={() => setQuestion(true)}>{t('reuseReplace')}</Button>
+      <Button icon="add" variant="primary" disabled={!ready || !plan.append || !!appended}
+        onClick={() => read(id, 'append')}>{t('reuseAppend')}</Button>
+    </div>
+    {question && ready && <ConfirmReplace target={doc.file.path} source={source.path} t={t}
+      close={() => setQuestion(false)} accept={() => read(id, 'replace', true)}/>}
+  </section>
+}

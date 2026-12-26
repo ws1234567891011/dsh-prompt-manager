@@ -8,6 +8,7 @@ import { createDrafts, guardDrafts, positionKey, restoreIssue, viaEntry } from '
 import { Merge } from './Merge.jsx'
 import { applyGroups, fetchBatch, projectBatches, sharedBy } from './navigation.js'
 import { locateHit } from './find.js'
+import { Reuse } from './Reuse.jsx'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -80,6 +81,7 @@ function Page({ t, useSessions, call, memory }) {
   // A late response from the previous session must never become the new editing target.
   async function run(task, accept, status = 'loading') {
     const ticket = ++sequence.current
+    if (mode === 'reuse') setMode('edit')
     setBusy(status); setNotice(null); setError(null)
     try {
       const result = await task()
@@ -277,6 +279,7 @@ function Page({ t, useSessions, call, memory }) {
     }, 'saving'))
   }
   function switchTab(tab) {
+    if (tab === 'reuse') setChecked(null)
     if (tab === 'diff' && !latest && !conflict && dirty && !problem && !issue) { check(); return }
     setMode(tab)
   }
@@ -289,13 +292,16 @@ function Page({ t, useSessions, call, memory }) {
   return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => {
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
       event.preventDefault()
-      if (!event.repeat && !question && !latest && !conflict && doc && inEditor) submit()
+      if (!event.repeat && !question && !latest && !conflict && doc && inEditor && mode !== 'reuse') submit()
     }
   }}>
     <style>{style}</style>
     <div className="dpm-page">
       <header className="dpm-line dpm-head" data-window-drag="">
-        {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => setInEditor(false)}>{t('back')}</Button>}
+        {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => {
+          if (mode === 'reuse') setMode('edit')
+          setInEditor(false)
+        }}>{t('back')}</Button>}
         <h1>{t('title')}</h1><span className="dpm-flex"/>
         {dirty && <span className="dpm-dirty" title={t('draftNote')}>{t('dirty')}</span>}
         <Button icon="refresh" disabled={!!busy} onClick={() => load()}>{t(listing ? 'refresh' : 'retry')}</Button>
@@ -325,15 +331,16 @@ function Page({ t, useSessions, call, memory }) {
           {doc.file?.scope === 'project' && !doc.file.workspaceId && <p className="dpm-hint">{t('sessionBound')}</p>}
           {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
           {!latest && <div className="dpm-tabs">
-            {(isRule ? ['edit', 'diff', 'preview'] : ['edit', 'diff']).map(tab =>
+            {(isRule ? ['edit', 'diff', 'preview'] : doc.editing && !conflict && !issue ? ['edit', 'diff', 'reuse'] : ['edit', 'diff']).map(tab =>
               <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}
           </div>}
           {latest ? <Merge {...{ doc, latest, t, shelf }} onAccept={acceptLatest}/>
+            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update }} onClose={() => setMode('edit')}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>
             : mode === 'preview' ? <PromptPreview t={t} rules={doc.rules}/>
             : isRule ? <RuleEditor {...{ t, doc, update, add, confirm }}/>
             : <FileEditor {...{ t, doc, update }}/>}
-          <footer>
+          {mode !== 'reuse' && <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
             {!latest && <p>{t(isRule ? 'rulesNote' : 'fileNote')}</p>}
             <div className="dpm-line dpm-actions">
@@ -351,7 +358,7 @@ function Page({ t, useSessions, call, memory }) {
                 </Button>
               </>}
             </div>
-          </footer>
+          </footer>}
         </article>
       </fieldset>}
     </div>

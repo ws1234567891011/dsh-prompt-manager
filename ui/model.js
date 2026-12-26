@@ -12,9 +12,16 @@ export const leaf = path => path.split(/[\\/]/).filter(Boolean).at(-1) || path
 export function projectGroups({ workspaces = [], cwd, projectRoot, files }) {
   const current = cwd && workspaces.find(item => pathKey(item.path) === pathKey(cwd))
   const groups = workspaces.map(item => ({ ...item, key: `workspace:${item.workspaceId}`, current: item === current }))
-  if (current) return [groups.find(group => group.current), ...groups.filter(group => !group.current)]
+  if (current) {
+    const first = groups.find(group => group.current)
+    if (first.pending || first.projectIssue) {
+      first.projectRoot = projectRoot; first.files = files.filter(file => file.scope === 'project')
+      first.retry = !!first.projectIssue; first.projectIssue = null; first.sessionOnly = true
+    }
+    return [first, ...groups.filter(group => !group.current)]
+  }
   if (!cwd) return groups
-  return [{ key: `session:${cwd}`, current: true, path: cwd, title: leaf(cwd), projectRoot,
+  return [{ key: `session:${cwd}`, current: true, sessionOnly: true, path: cwd, title: leaf(cwd), projectRoot,
     files: files.filter(file => file.scope === 'project') }, ...groups]
 }
 
@@ -42,9 +49,11 @@ export function fileEndpoint(action, file) {
 
 export function updateFileStatus(listing, value) {
   // A Git-root instruction can appear under more than one registered directory.
-  const update = files => files.map(file => pathKey(file.path) !== pathKey(value.path) ? file
+  const recent = new Map(listing.recent)
+  recent.set(pathKey(value.path), { status: value.status, size: value.size, reason: value.reason })
+  const update = files => files.map(file => pathKey(file.path) !== pathKey(value.path) || (file.status === 'unavailable' && file.id !== value.id) ? file
     : { ...file, status: value.status, size: value.size, reason: value.reason })
-  return { ...listing, files: update(listing.files),
+  return { ...listing, recent, files: update(listing.files),
     workspaces: listing.workspaces.map(group => ({ ...group, files: update(group.files) })) }
 }
 
@@ -53,6 +62,7 @@ export function targetIssue(doc, listing, sessionId) {
   if (file?.scope !== 'project') return null
   if (!file.workspaceId) return sessionId !== doc.sessionId ? 'sessionChanged' : null
   const group = listing?.workspaces.find(item => item.workspaceId === file.workspaceId)
+  if (group?.pending || (!group && listing?.indexPending)) return 'loading'
   return group?.files.some(item => item.id === file.id && item.status !== 'unavailable') ? null : 'workspaceChanged'
 }
 

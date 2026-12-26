@@ -2,6 +2,8 @@ import { mergeLabels } from './merge.js'
 
 // Keep the two locales together so label changes cannot leave an untranslated branch.
 const labels = {
+  sessionEntry: ['当前会话入口', 'Session only'],
+  sessionBound: ['此入口绑定当前会话。如需跨会话编辑，请在项目加载完成后从登记项目重新选取文件，草稿会保留。', 'This entry is tied to the session. For access across sessions, reopen it from the registered project once loaded. The draft is kept.'],
   ...mergeLabels,
   nav: ['提示词', 'Prompts'], title: ['提示词管理', 'Prompt manager'],
   rules: ['系统规则', 'System rules'], global: ['全局文件', 'Global files'], project: ['当前项目', 'Current project'],
@@ -10,7 +12,11 @@ const labels = {
   exists: ['已有', 'Exists'], missing: ['未创建', 'Missing'], unavailable: ['不可用', 'Unavailable'],
   projects: ['所有项目', 'All projects'], current: ['当前', 'Current'],
   searchProjects: ['搜索项目、路径或文件名', 'Search projects, paths or files'],
-  existingOnly: ['只看已有', 'Existing only'], existingCount: ['已有 {count}', '{count} existing'],
+  existingCount: ['已有 {count}', '{count} existing'], all: ['全部状态', 'All statuses'],
+  filterStatus: ['筛选文件状态', 'Filter files by status'], sortBy: ['项目排序', 'Sort projects'],
+  byName: ['按项目名', 'By name'], byCount: ['按已有数量', 'By file count'],
+  retryProject: ['重试此项目', 'Retry this project'], loadingProjects: ['正在分批读取项目列表…', 'Loading project metadata in batches…'],
+  sharedFile: ['已发现 {count} 个项目共用此路径，保存会同时影响它们。', 'This path is shared by {count} known projects. Saving affects all of them.'],
   collapseAll: ['全部收起', 'Collapse all'], expandAll: ['全部展开', 'Expand all'],
   projectHint: ['列出 DSH 已登记的工作区和当前本地目录。', 'Includes registered workspaces and the current local directory.'],
   noMatches: ['没有匹配的文件，请调整搜索或筛选条件。', 'No matching files. Adjust your search or filters.'],

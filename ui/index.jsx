@@ -6,6 +6,7 @@ import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
 import { createDrafts, guardDrafts, positionKey, restoreIssue, viaEntry } from './drafts.js'
 import { Merge } from './Merge.jsx'
+import { applyGroups, fetchBatch, projectBatches, sharedBy } from './navigation.js'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -41,6 +42,7 @@ function Page({ t, useSessions, call, memory }) {
   const [question, setQuestion] = useState(null)
   const [checked, setChecked] = useState(null)
   const sequence = useRef(0)
+  const registry = useRef(0)
   const editor = useRef(null)
   const shelf = memory.shelf
   const dirty = changed(doc)
@@ -81,20 +83,42 @@ function Page({ t, useSessions, call, memory }) {
     setLatest(paused?.latest ?? null); setError(null); setNotice(null)
   }
 
+  async function populate(data, active) {
+    const ticket = ++registry.current
+    try {
+      const { workspaces } = await call('projectIndex', {})
+      if (ticket !== registry.current) return
+      setListing(current => ({ ...current, indexPending: false, workspaces: workspaces.map(item => ({ ...item, files: [], pending: true })) }))
+      for (const ids of projectBatches(workspaces, data.cwd, active)) {
+        const rows = await fetchBatch(call, ids)
+        if (ticket !== registry.current) return
+        setListing(current => applyGroups(current, rows))
+      }
+    } catch {
+      if (ticket === registry.current) setListing(current => ({ ...current, indexPending: false, registryError: true }))
+    }
+  }
+  async function retryProject(id) {
+    const ticket = registry.current
+    setListing(current => ({ ...current, workspaces: current.workspaces.map(item => item.workspaceId === id ? { ...item, pending: true } : item) }))
+    const rows = await fetchBatch(call, [id])
+    if (ticket === registry.current) setListing(current => applyGroups(current, rows))
+  }
   function load(restore = true) {
-    return run(() => call('library', { sessionId }), data => {
-      setListing(data)
+    return run(() => call('list', { sessionId }), data => {
+      setListing({ ...data, workspaces: [], indexPending: true })
       const draft = restore ? shelf.last() : shelf.entries.get('rules')
+      void populate(data, draft?.file?.workspaceId)
       show(draft ?? rulesDoc(data, doc?.selected), 'edit', !!draft)
       if (draft?.kind === 'rules') setError(restoreIssue(draft, data))
-      if (draft?.file && !targetIssue(draft, data, sessionId)) verifyFile(draft)
+      if (draft?.file && (draft.file.workspaceId || !targetIssue(draft, data, sessionId))) verifyFile(draft)
     })
   }
 
   useLayoutEffect(() => {
     setQuestion(null); setListing(null); setDoc(null)
     void load()
-    return () => { sequence.current++ }
+    return () => { sequence.current++; registry.current++ }
   }, [sessionId])
 
   function confirm(message, label, action, safe = false) {
@@ -124,7 +148,7 @@ function Page({ t, useSessions, call, memory }) {
   function resume(draft) {
     if (draft.kind === 'rules') return select(draft.selected)
     show(draft)
-    if (!targetIssue(draft, listing, sessionId)) verifyFile(draft)
+    if (draft.file.workspaceId || !targetIssue(draft, listing, sessionId)) verifyFile(draft)
   }
   function verifyFile(draft) {
     read(draft.file, value => {
@@ -136,7 +160,7 @@ function Page({ t, useSessions, call, memory }) {
     if (file.id === doc.file?.id) { setMode('edit'); setInEditor(true); return }
     if (file.status === 'unavailable') { setError(file.reason || 'IO_ERROR'); return }
     read(file, value => {
-      setListing(updateFileStatus(listing, value))
+      setListing(current => updateFileStatus(current, value))
       const draft = shelf.get({ file: value })
       const next = draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId)
       show(next)
@@ -153,7 +177,7 @@ function Page({ t, useSessions, call, memory }) {
       show(shelf.entries.get('rules') ?? rulesDoc(listing), 'edit', false)
       if (isRule || issue || error === 'INVALID_FILE') return load(false)
       read(doc.file, value => {
-        setListing(updateFileStatus(listing, value))
+        setListing(current => updateFileStatus(current, value))
         show(fileDoc(value, sessionId))
       })
     })
@@ -190,7 +214,7 @@ function Page({ t, useSessions, call, memory }) {
   }
   function reviewSuggestion() {
     run(async () => {
-      const fresh = await call('library', { sessionId })
+      const fresh = await call('list', { sessionId })
       const proposal = await call('suggestion', { sessionId, token: listing.suggestion.token })
       if (proposal.kind === 'rules' && proposal.draft.revision !== fresh.revision) throw { code: 'STALE_PROPOSAL' }
       return { fresh, proposal }
@@ -202,7 +226,7 @@ function Page({ t, useSessions, call, memory }) {
       const previous = shelf.get(next)
       const accept = () => {
         if (previous) shelf.finish(previous)
-        setListing(fresh); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
+        setListing(current => ({ ...current, ...fresh })); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
       }
       setQuestion({ message: t('reviewTarget', { target }), preview: next, safe: true,
         label: t(previous ? 'replaceDraft' : 'useProposal'),
@@ -223,9 +247,9 @@ function Page({ t, useSessions, call, memory }) {
     }, ({ value, verified }) => {
       const suggestion = doc.proposal === listing.suggestion?.token ? null : listing.suggestion
       if (isRule) {
-        setListing({ ...listing, ...value, suggestion }); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
+        setListing(current => ({ ...current, ...value, suggestion })); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
       } else {
-        setListing({ ...updateFileStatus(listing, value), suggestion }); show(fileDoc(value, sessionId)); setNotice('savedFile')
+        setListing(current => ({ ...updateFileStatus(current, value), suggestion })); show(fileDoc(value, sessionId)); setNotice('savedFile')
       }
       if (verified) setNotice('verifiedSave')
     }, 'saving'))
@@ -237,6 +261,7 @@ function Page({ t, useSessions, call, memory }) {
   const submit = mode === 'diff' && checked === doc && !conflict && !latest ? save : check
   const saveLabel = isRule ? 'apply' : doc?.file.version === null ? 'createFile' : 'save'
   const title = isRule ? t('rules') : doc?.file.name
+  const shared = React.useMemo(() => sharedBy(listing, doc?.file), [listing, doc?.file])
   const showProposal = listing?.suggestion && listing.suggestion.token !== doc?.proposal
 
   return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => {
@@ -261,10 +286,10 @@ function Page({ t, useSessions, call, memory }) {
       {issue && <div role="alert" className="dpm-message warn">{t(issue)}</div>}
       {showProposal && <div className="dpm-message">{t('proposal')}
         <Button onClick={reviewSuggestion} disabled={!!busy}>{t('viewProposal')}</Button>
-        <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing({ ...listing, suggestion: null }))}>{t('dismiss')}</Button>
+        <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing(current => ({ ...current, suggestion: null })))}>{t('dismiss')}</Button>
       </div>}
       {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
-        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, resume }} drafts={shelf.entries}/>
+        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, resume, retryProject }} drafts={shelf.entries}/>
         <article className="dpm-editor" ref={editor} onSelect={e => shelf.remember(doc, e.target)}
           onScrollCapture={e => shelf.remember(doc, e.target)}>
           <div className="dpm-line dpm-meta">
@@ -272,6 +297,9 @@ function Page({ t, useSessions, call, memory }) {
             {isRule && <small className="dpm-stats">{t('active', { count: stats.count, total: doc.rules.length })} · {(stats.bytes / 1024).toFixed(1)} / 64 KiB</small>}
           </div>
           {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
+          {shared.length > 1 && <details className="dpm-shared"><summary>{t('sharedFile', { count: shared.length })}</summary>
+            {shared.map(group => <p key={group.key}>{group.title} · {group.path}</p>)}</details>}
+          {doc.file?.scope === 'project' && !doc.file.workspaceId && <p className="dpm-hint">{t('sessionBound')}</p>}
           {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
           {!latest && <div className="dpm-tabs">
             {(isRule ? ['edit', 'diff', 'preview'] : ['edit', 'diff']).map(tab =>

@@ -1,5 +1,6 @@
 import React from 'react'
-import { compare, filterProjects, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
+import { compare, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
+import { visibleGroups } from './navigation.js'
 import { MAX_RULES } from '../lib/shared.js'
 import { draftKey, MAX_DRAFTS } from './drafts.js'
 
@@ -42,13 +43,16 @@ function FileRows({ files, group, t, selected, selectFile }) {
   })
 }
 
-function Projects({ t, listing, selected, selectFile }) {
+function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
   const [query, setQuery] = React.useState('')
-  const [existingOnly, setExistingOnly] = React.useState(false)
+  const [status, setStatus] = React.useState('all')
+  const [sort, setSort] = React.useState('name')
   const [overrides, setOverrides] = React.useState({})
   const groups = React.useMemo(() => projectGroups(listing), [listing])
-  const visible = React.useMemo(() => filterProjects(groups, query, existingOnly), [groups, query, existingOnly])
-  const filtering = !!query.trim() || existingOnly
+  const signature = JSON.stringify([...drafts.keys()].sort())
+  const visible = React.useMemo(() => visibleGroups(groups, query, status, sort, drafts), [groups, query, status, sort, signature])
+  const filtering = !!query.trim() || status !== 'all'
+  const loading = listing.indexPending || groups.some(group => group.pending)
   const expanded = group => overrides[group.key] ?? (filtering || group.current || group.files.some(f => f.id === selected))
   const expandable = visible.filter(group => !group.projectIssue && group.files.length)
   const allOpen = expandable.every(expanded)
@@ -61,10 +65,15 @@ function Projects({ t, listing, selected, selectFile }) {
       <input type="search" placeholder={t('searchProjects')} aria-label={t('searchProjects')} value={query}
         onChange={event => { setQuery(event.target.value); setOverrides({}) }}/></div>
     <div className="dpm-project-options">
-      <label><input type="checkbox" checked={existingOnly}
-        onChange={event => { setExistingOnly(event.target.checked); setOverrides({}) }}/>{t('existingOnly')}</label>
+      <select aria-label={t('filterStatus')} value={status} onChange={e => { setStatus(e.target.value); setOverrides({}) }}>
+        {['all', 'exists', 'missing', 'unavailable', 'dirty'].map(key => <option value={key} key={key}>{t(key)}</option>)}
+      </select>
+      <select aria-label={t('sortBy')} value={sort} onChange={e => setSort(e.target.value)}>
+        <option value="name">{t('byName')}</option><option value="count">{t('byCount')}</option>
+      </select>
       {expandable.length > 0 && <button type="button" onClick={toggleAll}>{t(allOpen ? 'collapseAll' : 'expandAll')}</button>}
     </div>
+    {loading && <p role="status">{t('loadingProjects')}</p>}
     {listing.registryError && <p role="alert" className="dpm-red">{t('registryError')}</p>}
     {listing.projectIssue === 'remote' && <p>{t('project-remote')}</p>}
     {visible.map(group => {
@@ -76,22 +85,24 @@ function Projects({ t, listing, selected, selectFile }) {
           onClick={() => setOverrides({ ...overrides, [group.key]: !open })}>
           <Icon size={14} name={open ? 'down' : 'right'}/>
           <span className="dpm-project-heading"><span className="dpm-project-name">{group.title || leaf(group.path)}</span>
-            {group.current && <small>{t('current')}</small>}</span>
+            {group.current && <small>{t(group.sessionOnly ? 'sessionEntry' : 'current')}</small>}</span>
           <small className={group.projectIssue ? 'unavailable' : group.count ? 'exists' : ''}>
-            {group.projectIssue ? t('unavailable') : t('existingCount', { count: group.count })}</small>
+            {group.pending ? t('loading') : group.projectIssue ? t('unavailable') : t('existingCount', { count: group.count })}</small>
           <span className="dpm-project-path" dir="rtl"><bdi dir="ltr">{group.path}</bdi></span>
         </button>
+        {group.workspaceId && !group.pending && (group.retry || group.projectIssue || group.files.some(f => f.status === 'unavailable')) &&
+          <Button onClick={() => retryProject(group.workspaceId)}>{t('retryProject')}</Button>}
         {open && <div className="dpm-project-files">
           <FileRows {...{ group, selected, selectFile, t }} files={group.files}/>
         </div>}
       </div>
     })}
-    {!visible.length && !listing.registryError && <p>{t(groups.length ? 'noMatches' : 'noProjects')}</p>}
+    {!visible.length && !listing.registryError && !loading && <p>{t(groups.length ? 'noMatches' : 'noProjects')}</p>}
     {groups.length > 0 && <p className="dpm-hint">{t('projectHint')}</p>}
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, drafts, resume }) {
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, drafts, resume, retryProject }) {
   const rules = ruleDraft.rules
   const selected = doc.kind === 'rules' ? doc.selected : null
   return <nav className="dpm-library" aria-label={t('title')}>
@@ -118,7 +129,7 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, d
     <section className="dpm-group"><h3>{t('global')}</h3>
       <FileRows t={t} files={listing.files.filter(file => file.scope === 'global')} selected={doc.file?.id} selectFile={selectFile}/>
     </section>
-    <Projects {...{ t, listing, selectFile }} selected={doc.file?.id}/>
+    <Projects {...{ t, listing, selectFile, drafts, retryProject }} selected={doc.file?.id}/>
   </nav>
 }
 

@@ -104,6 +104,18 @@ test('所有项目只面向所有者页面，跨项目接口不接受任意路�
   assert.equal(degraded.value.files[0].id, file.id)
 })
 
+test('项目索引和按批元数据只面向所有者，不对工具和访客开放', async () => {
+  const { files, manager, call, run } = setup()
+  files.indexProjects = () => [{ workspaceId: 'w', title: 'W', path: '/w' }]
+  files.describeProject = async () => ({ ...files.indexProjects()[0], files: [] })
+  for (const [name, input] of [['projectIndex', {}], ['projectBatch', { workspaceIds: ['w'] }]]) {
+    assert.equal(manager.query[name], undefined)
+    assert.equal((await call(name, input)).value.workspaces.length, 1)
+    assert.equal((await call(name, input, { principal: { kind: 'guest' } })).error.code, 'ACCESS_DENIED')
+    await assert.rejects(run({ action: name }), { code: 'INVALID_REQUEST' })
+  }
+})
+
 test('规则预览无副作用；排序、修改、全部关闭、清空及重启后准确恢复', async () => {
   const { call, domain, files, log, manager } = setup()
   const initial = await call('previewRules', full)

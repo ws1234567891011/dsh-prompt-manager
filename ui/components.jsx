@@ -1,6 +1,7 @@
 import React from 'react'
 import { compare, filterProjects, leaf, move, projectGroups, ruleChanges, summary } from './model.js'
 import { MAX_RULES } from '../lib/shared.js'
+import { draftKey, MAX_DRAFTS } from './drafts.js'
 
 const paths = {
   prompt: 'M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H9l-5 3v-3.25A2 2 0 0 1 3 16V6a2 2 0 0 1 2-2Z M7 8l3 3-3 3m6 0h4',
@@ -90,10 +91,18 @@ function Projects({ t, listing, selected, selectFile }) {
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add }) {
-  const rules = doc.kind === 'rules' ? doc.rules : listing.rules
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, drafts, resume }) {
+  const rules = ruleDraft.rules
   const selected = doc.kind === 'rules' ? doc.selected : null
   return <nav className="dpm-library" aria-label={t('title')}>
+    {!!drafts.size && <section className="dpm-group">
+      <h3>{t('dirty')}<span>{drafts.size} / {MAX_DRAFTS}</span></h3>
+      {Array.from(drafts, ([key, draft]) => <button type="button" key={key} className="dpm-row"
+        aria-pressed={key === draftKey(doc)} title={draft.file?.path ?? t('rules')} onClick={() => resume(draft)}>
+        <Icon name={draft.file ? 'file' : 'prompt'}/><span className="dpm-name" dir="rtl"><bdi dir="ltr">{draft.file?.path ?? t('rules')}</bdi></span>
+      </button>)}
+      <p>{t('draftNote')}</p>
+    </section>}
     <section className="dpm-group">
       <h3>{t('rules')}<span>{rules.length}</span></h3>
       {rules.map((rule, index) => <button type="button" key={rule.id} className="dpm-row"

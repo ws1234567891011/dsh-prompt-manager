@@ -5,7 +5,7 @@ export function mainSession(state) {
   return Object.values(state.byId).find(item => (item.retainedBy.mainView ?? 0) > 0)?.id ?? null
 }
 
-const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path
+export const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path
 export const leaf = path => path.split(/[\\/]/).filter(Boolean).at(-1) || path
 
 // Pin the current directory without listing it twice. An unregistered worktree is session-bound.

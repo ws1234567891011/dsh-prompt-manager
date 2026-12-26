@@ -4,6 +4,7 @@ import { againstLatest, changed, destructive, fileDoc, fileEndpoint, fileTarget,
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
+import { createDrafts, guardDrafts, positionKey, viaEntry } from './drafts.js'
 import style from './style.css'
 
 const ID = 'ws-dsh-prompt-manager'
@@ -39,6 +40,8 @@ function Page({ t, useSessions, call, memory }) {
   const [question, setQuestion] = useState(null)
   const [checked, setChecked] = useState(null)
   const sequence = useRef(0)
+  const editor = useRef(null)
+  const shelf = memory.shelf
   const dirty = changed(doc)
   const isRule = doc?.kind === 'rules'
   const issue = targetIssue(doc, listing, sessionId)
@@ -46,10 +49,15 @@ function Page({ t, useSessions, call, memory }) {
   const conflict = conflictCodes.includes(error) && dirty
   const stats = isRule && summary(doc.rules)
 
-  // Keep a dirty draft in this client instance when the main panel unmounts. Never use browser storage.
+  const cursor = positionKey(doc)
   useLayoutEffect(() => {
-    if (doc) memory.draft = dirty ? doc : null
-  }, [doc, dirty, memory])
+    const area = editor.current?.querySelector('#dpm-text')
+    const pos = shelf.positions.get(cursor)
+    if (area && mode === 'edit') {
+      area.setSelectionRange(pos?.start ?? 0, pos?.end ?? 0)
+      area.scrollTop = pos?.top ?? 0
+    }
+  }, [cursor, mode, inEditor, shelf, doc?.editing])
 
   // A late response from the previous session must never become the new editing target.
   async function run(task, accept, status = 'loading') {
@@ -66,14 +74,15 @@ function Page({ t, useSessions, call, memory }) {
   }
 
   function show(next, tab = 'edit', focus = true) {
+    if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return }
     setDoc(next); setMode(tab); setInEditor(focus); setChecked(null)
     setLatest(null); setError(null); setNotice(null)
   }
 
-  function load(restore = false) {
+  function load(restore = true) {
     return run(() => call('library', { sessionId }), data => {
       setListing(data)
-      const draft = restore ? memory.draft : null
+      const draft = restore ? shelf.last() : shelf.entries.get('rules')
       show(draft ?? rulesDoc(data, doc?.selected), 'edit', !!draft)
       if (draft?.kind === 'rules' && draft.revision !== data.revision) setError('STALE_RULES')
     })
@@ -81,48 +90,50 @@ function Page({ t, useSessions, call, memory }) {
 
   useLayoutEffect(() => {
     setQuestion(null); setListing(null); setDoc(null)
-    void load(true)
+    void load()
     return () => { sequence.current++ }
   }, [sessionId])
 
   function confirm(message, label, action, safe = false) {
     setQuestion({ message, label, action, safe })
   }
-  function leave(action) {
-    if (dirty) confirm(t('discardQ'), t('discard'), action)
-    else action()
-  }
   function update(next) {
+    if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
     setDoc(next); setChecked(null); setLatest(null); setNotice(null)
     if (!conflict) setError(null)
+    return true
   }
+  const ruleDraft = isRule ? doc : shelf.entries.get('rules') ?? (listing && rulesDoc(listing))
   function select(id, tab = 'edit') {
-    if (isRule) {
-      setDoc({ ...doc, selected: id ?? null }); setInEditor(true); setMode(tab); setNotice(null)
-    } else leave(() => show(rulesDoc(listing, id), tab))
+    show({ ...ruleDraft, selected: id ?? null }, tab)
+    if (ruleDraft.revision !== listing.revision) setError('STALE_RULES')
   }
   function add() {
-    const action = () => {
-      const base = isRule ? doc : rulesDoc(listing)
-      const id = crypto.randomUUID()
-      show({ ...base, selected: id, rules: [...base.rules, { id, name: '', text: '', enabled: false }] })
-    }
-    if (isRule) action(); else leave(action)
+    const id = crypto.randomUUID()
+    show({ ...ruleDraft, selected: id, rules: [...ruleDraft.rules, { id, name: '', text: '', enabled: false }] })
+  }
+  function resume(draft) {
+    if (draft.kind === 'rules') return select(draft.selected)
+    show(draft)
   }
   function selectFile(file) {
     if (file.id === doc.file?.id) { setMode('edit'); setInEditor(true); return }
     if (file.status === 'unavailable') { setError(file.reason || 'IO_ERROR'); return }
-    leave(() => read(file, value => {
+    read(file, value => {
       setListing(updateFileStatus(listing, value))
-      show(fileDoc(value, sessionId))
-    }))
+      const draft = shelf.get({ file: value })
+      show(draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId))
+    })
   }
   function read(file, accept) {
     return run(() => call(fileEndpoint('read', file), fileTarget(file, sessionId)), accept)
   }
   function discard() {
-    leave(() => {
-      if (isRule || issue || error === 'INVALID_FILE') return load()
+    confirm(t('discardQ'), t('discard'), () => {
+      // Explicitly discarding this revision must not depend on being able to read it.
+      if (!shelf.forget(doc)) return
+      show(shelf.entries.get('rules') ?? rulesDoc(listing), 'edit', false)
+      if (isRule || issue || error === 'INVALID_FILE') return load(false)
       read(doc.file, value => {
         setListing(updateFileStatus(listing, value))
         show(fileDoc(value, sessionId))
@@ -140,7 +151,7 @@ function Page({ t, useSessions, call, memory }) {
     // Never authorize a save from a different draft, including after a stale comparison.
     run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc)), preview => {
       const next = reviewed(doc, preview)
-      setDoc(next); setChecked(preview.change === 'unchanged' ? null : next)
+      shelf.track(next); setDoc(next); setChecked(preview.change === 'unchanged' ? null : next)
       setLatest(null); setMode('diff'); setInEditor(true)
     }, 'working')
   }
@@ -170,10 +181,13 @@ function Page({ t, useSessions, call, memory }) {
         ? { ...rulesDoc(proposal.draft), base: fresh.rules }
         : { ...fileDoc(proposal.file, sessionId), text: proposal.text, editing: true }
       const target = next.file?.path ?? t('rules')
+      const previous = shelf.get(next)
+      const accept = () => {
+        setListing(fresh); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
+      }
       setQuestion({ message: t('reviewTarget', { target }), preview: next, safe: true,
-        label: t(dirty ? 'replaceDraft' : 'useProposal'), action: () => leave(() => {
-          setListing(fresh); show({ ...next, proposal: listing.suggestion.token, proposedIn: sessionId }, 'diff')
-        }) })
+        label: t(previous ? 'replaceDraft' : 'useProposal'),
+        action: () => previous ? confirm(t('discardQ'), t('replaceDraft'), accept) : accept() })
     })
   }
   function save(confirmed = false) {
@@ -184,7 +198,7 @@ function Page({ t, useSessions, call, memory }) {
     setChecked(null)
     memory.save(() => run(async () => {
       const result = await commitDraft(doc, sessionId, call)
-      if (memory.draft === doc) memory.draft = null
+      shelf.forget(doc)
       if (doc.proposal) await call('dismiss', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
       return result
     }, ({ value, verified }) => {
@@ -218,7 +232,7 @@ function Page({ t, useSessions, call, memory }) {
         {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => setInEditor(false)}>{t('back')}</Button>}
         <h1>{t('title')}</h1><span className="dpm-flex"/>
         {dirty && <span className="dpm-dirty" title={t('draftNote')}>{t('dirty')}</span>}
-        <Button icon="refresh" disabled={!!busy} onClick={() => leave(() => load(!listing))}>{t(listing ? 'refresh' : 'retry')}</Button>
+        <Button icon="refresh" disabled={!!busy} onClick={() => load()}>{t(listing ? 'refresh' : 'retry')}</Button>
       </header>
       {busy && <div role="status" className="dpm-loading"><progress aria-label={t(busy)}/>{t(busy)}</div>}
       {error && <div role="alert" className="dpm-message error">{t(error)}
@@ -231,8 +245,9 @@ function Page({ t, useSessions, call, memory }) {
         <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing({ ...listing, suggestion: null }))}>{t('dismiss')}</Button>
       </div>}
       {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
-        <Library {...{ t, listing, doc, select, selectFile, add }}/>
-        <article className="dpm-editor">
+        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, resume }} drafts={shelf.entries}/>
+        <article className="dpm-editor" ref={editor} onSelect={e => shelf.remember(doc, e.target)}
+          onScrollCapture={e => shelf.remember(doc, e.target)}>
           <div className="dpm-line dpm-meta">
             <h2>{title}</h2><small>{isRule ? t('scope') : doc.file.workspaceTitle || t(doc.file.scope)}</small>
             {isRule && <small className="dpm-stats">{t('active', { count: stats.count, total: doc.rules.length })} · {(stats.bytes / 1024).toFixed(1)} / 64 KiB</small>}
@@ -271,14 +286,11 @@ function Page({ t, useSessions, call, memory }) {
 
 export const inject = ['slots', 'locale', 'connection']
 export function apply(ctx) {
-  const memory = { draft: null, save: singleFlight() }
+  const memory = { shelf: createDrafts(), save: singleFlight() }
   ctx.effect(() => {
-    const guard = event => {
-      if (!memory.draft) return
-      event.preventDefault(); event.returnValue = ''
-    }
+    const guard = event => guardDrafts(memory.shelf, event)
     window.addEventListener('beforeunload', guard)
-    return () => { window.removeEventListener('beforeunload', guard); memory.draft = null }
+    return () => { window.removeEventListener('beforeunload', guard); memory.shelf.clear() }
   }, 'prompt-manager: guard unsaved drafts')
   ctx.effect(() => ctx.locale.register(ID, dictionary), 'prompt-manager: dictionaries')
   const t = ctx.locale.bind(ID)

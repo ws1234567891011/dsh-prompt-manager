@@ -17,6 +17,7 @@ const labels = {
   workspaceChanged: ['项目已移除、路径改变或暂时不可用。已保留草稿，不能写入其他项目。', 'The project was removed, moved or is unavailable. The draft is kept and cannot be saved to another project.'],
   added: ['新增规则', 'Added rule'], removed: ['删除规则', 'Removed rule'], modified: ['修改规则', 'Modified rule'],
   draftNote: ['草稿只暂存在当前窗口，关闭或重新加载后可能丢失。', 'Drafts live in this window only and may be lost on close or reload.'],
+  DRAFT_LIMIT: ['已有 8 份草稿。请先保存或放弃其中一份，再编辑新目标。', 'All eight draft slots are full. Save or discard one before editing another target.'],
   close: ['关闭', 'Close'], useProposal: ['载入为草稿', 'Load as draft'], replaceDraft: ['用建议替换草稿', 'Replace draft with suggestion'],
   reviewTarget: ['建议修改：{target}（仅预览）', 'Suggested changes to {target} (preview only)'],
   newRule: ['新建规则', 'New rule'], first: ['创建第一条规则', 'Create your first rule'], unnamed: ['未命名规则', 'Untitled rule'],

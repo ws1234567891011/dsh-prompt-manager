@@ -1,3 +1,5 @@
+import { MAX_FILE_BYTES } from '../lib/format.js'
+import { fileInsights } from './insights.js'
 import { compare, fileEndpoint, fileTarget, pathKey, projectGroups, targetIssue } from './model.js'
 
 export const reuseLabels = {
@@ -8,6 +10,7 @@ export const reuseLabels = {
   reuseReload: ['重新读取来源', 'Reload source'],
   reuseTarget: ['目标草稿', 'Target draft'],
   reuseEmpty: ['没有可读取的已有文件。', 'No existing files are available to read.'],
+  reusePartial: ['部分项目或文件暂时不可用。可继续使用已列出的来源，或返回列表重试。', 'Some projects or files are unavailable. Use a listed source or return to the list to retry.'],
   reuseSame: ['来源和目标是同一个文件，请另选来源。', 'Source and target are the same file. Choose another source.'],
   reuseEqual: ['来源与当前草稿的内容相同。', 'The source matches the current draft.'],
   reuseBlank: ['来源没有正文，不能用于追加或替换。', 'The source is blank and cannot be appended or used as a replacement.'],
@@ -21,7 +24,12 @@ export const reuseLabels = {
   reusePage: ['第 {index} / {total} 页', 'Page {index} of {total}'],
   reusePrevPage: ['上一页', 'Previous page'], reuseNextPage: ['下一页', 'Next page'],
   reuseAppend: ['追加到草稿', 'Append to draft'], reuseReplace: ['替换草稿', 'Replace draft'],
+  reuseAppendBytes: ['追加后 {bytes} 字节', 'After appending: {bytes} bytes'],
+  reuseReplaceBytes: ['替换后 {bytes} 字节', 'After replacing: {bytes} bytes'],
+  reuseBudget: ['按目标文件格式计算，最多 1 MiB。', 'Based on the target file format. Limit: 1 MiB.'],
   reuseLong: ['追加后将超过 1 MiB，无法追加。', 'Appending would exceed 1 MiB.'],
+  reuseReplaceLong: ['替换后将超过 1 MiB，无法替换。', 'Replacing would exceed 1 MiB.'],
+  reuseInvalidDraft: ['目标草稿含无效字符，无法追加。请返回编辑修正。', 'Cannot append to a draft with invalid characters. Return to the editor to fix the draft.'],
   reuseQuestion: ['用来源全文替换目标草稿，包括尚未保存的修改？不会写入磁盘。', 'Replace the entire target draft, including unsaved edits, with the source text? Neither file will be written.'],
   reuseAppendDone: ['已追加到目标草稿，尚未保存。', 'Appended to the target draft. Not saved.'],
   reuseReplaceDone: ['已替换目标草稿，尚未保存。', 'Replaced the target draft. Not saved.'],
@@ -30,7 +38,6 @@ export const reuseLabels = {
   reuseReturn: ['返回编辑', 'Back to editor'],
 }
 
-const limit = 1024 * 1024
 const matches = (a, b) => a.id === b.id && a.workspaceId === b.workspaceId && a.scope === b.scope && a.path === b.path
 
 // Workspace-specific IDs can refer to the same shared ancestor on disk.
@@ -38,14 +45,34 @@ export function sameFile(a, b) {
   return a.id === b.id || pathKey(a.path) === pathKey(b.path)
 }
 
-export function reuseGroups(listing, sessionId) {
+export function reuseGroups(listing, sessionId, selectedKey) {
   const global = { key: 'global', files: listing.files.filter(file => file.scope === 'global' && !file.workspaceId) }
+  const sessionKey = `session:${listing.cwd}`
   return [global, ...projectGroups(listing)].flatMap(group => {
-    if (group.projectIssue || (group.current && !group.workspaceId && !sessionId)) return []
+    if (group.projectIssue) return []
+    // Keep an active session selection through index loading, retries and completion.
+    // Once probed, only paths still listed as readable in BOTH views may stay pinned.
+    if (group.sessionOnly || (group.current && selectedKey === sessionKey)) {
+      if (!sessionId || listing.projectIssue) return []
+      const available = group.sessionOnly ? null : new Set(group.files.filter(file => file.scope === 'project' &&
+        file.workspaceId === group.workspaceId && file.status === 'exists').map(file => pathKey(file.path)))
+      const files = listing.files.filter(file => file.scope === 'project' && file.workspaceId === undefined &&
+        file.status === 'exists' && (!available || available.has(pathKey(file.path))))
+      if (files.length) return [{ ...group, key: sessionKey, path: listing.cwd, workspaceId: undefined, sessionOnly: true, files }]
+      if (group.sessionOnly) return []
+    }
     const files = group.files.filter(file => file.status === 'exists' && file.workspaceId === group.workspaceId &&
       (group.key === 'global' || file.scope === 'project'))
     return files.length ? [{ ...group, files }] : []
   })
+}
+
+export function reuseStatus({ registryError, indexPending, workspaces = [], files }, groups) {
+  if (registryError) return 'registryError'
+  if (indexPending || workspaces.some(item => item.pending)) return 'loadingProjects'
+  const unavailable = file => file.status === 'unavailable'
+  if (files.some(unavailable) || workspaces.some(item => item.projectIssue || item.files.some(unavailable))) return 'reusePartial'
+  return groups.length ? null : 'reuseEmpty'
 }
 
 export function reuseTargetIssue(doc, listing, sessionId) {
@@ -67,7 +94,7 @@ export function sourceKey(file) {
 
 function textIssue(text) {
   if (typeof text !== 'string' || text.includes('\0') || !text.isWellFormed()) return 'INVALID_TEXT'
-  return text.length > limit || new TextEncoder().encode(text).length > limit ? 'TOO_LARGE' : null
+  return text.length > MAX_FILE_BYTES || new TextEncoder().encode(text).length > MAX_FILE_BYTES ? 'TOO_LARGE' : null
 }
 
 // Both the preview and the final version check resolve an ID through the library.
@@ -76,11 +103,13 @@ export function createReuseReader() {
   let sequence = 0
   return {
     cancel() { sequence++ },
-    async read({ doc, listing, sessionId, call }, id, preview) {
+    async read({ doc, listing, sessionId, groupKey, call }, id, preview) {
       const ticket = ++sequence
       const issue = reuseTargetIssue(doc, listing, sessionId)
       if (issue) return { error: issue }
-      const file = reuseGroups(listing, sessionId).flatMap(group => group.files).find(item => item.id === id)
+      const groups = reuseGroups(listing, sessionId, groupKey)
+      const file = groups.filter(group => groupKey === undefined || groupKey === group.key)
+        .flatMap(group => group.files).find(item => item.id === id)
       if (!file || (preview && !matches(preview, file))) return { error: 'reuseLost' }
       if (sameFile(doc.file, file)) return { error: 'reuseSame' }
       try {
@@ -108,6 +137,13 @@ function appendText(before, after) {
   return before + '\n'.repeat(2 - count) + after
 }
 
+function candidate(format, text, tooLarge) {
+  // Legacy hosts did not send the target format. Keep the plain UTF-8 guard without claiming a stored size.
+  const { problem, size } = format ? fileInsights(format, text) : { problem: textIssue(text) }
+  const issue = !problem ? null : problem === 'INVALID_TEXT' ? problem : tooLarge
+  return { text: issue ? null : text, issue, size }
+}
+
 export function reusePlan(doc, source) {
   if (doc?.kind !== 'file' || !doc.editing || source?.status !== 'exists') return { issue: 'INVALID_FILE' }
   if (sameFile(doc.file, source)) return { issue: 'reuseSame' }
@@ -115,9 +151,14 @@ export function reusePlan(doc, source) {
   const issue = textIssue(source.text)
   if (issue) return { issue }
   if (!source.text.trim()) return { issue: 'reuseBlank' }
-  const append = appendText(doc.text, source.text)
-  const problem = textIssue(append)
-  return { append: problem ? null : append, appendIssue: problem === 'TOO_LARGE' ? 'reuseLong' : problem, replace: source.text }
+  // Mixed line endings are positional. Measuring the source separately and adding sizes is not equivalent.
+  const replace = candidate(doc.file.format, source.text, 'reuseReplaceLong')
+  const append = doc.text.length > MAX_FILE_BYTES ? { text: null, issue: 'reuseLong' }
+    : candidate(doc.file.format, appendText(doc.text, source.text), 'reuseLong')
+  return {
+    append: append.text, appendIssue: append.issue, appendBytes: append.size,
+    replace: replace.text, replaceIssue: replace.issue, replaceBytes: replace.size,
+  }
 }
 
 export function reuseChange(doc, source, action, confirmed = false) {

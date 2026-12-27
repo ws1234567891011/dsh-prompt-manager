@@ -45,6 +45,7 @@ function Page({ t, useSessions, call, memory }) {
   const registry = useRef(0)
   const editor = useRef(null)
   const returning = useRef(false)
+  const returnToText = useRef(false)
   const [validation, setValidation] = useState(null)
   const jump = useRef(null)
   const shelf = memory.shelf
@@ -65,9 +66,11 @@ function Page({ t, useSessions, call, memory }) {
     const area = editor.current?.querySelector('#dpm-text')
     const pos = shelf.positions.get(cursor)
     if (area && mode === 'edit') {
+      if (returnToText.current) focusFirst(editor.current, [area])
       area.setSelectionRange(pos?.start ?? 0, pos?.end ?? 0)
       area.scrollTop = pos?.top ?? 0
     }
+    returnToText.current = false
   }, [cursor, mode, inEditor, shelf, doc?.editing])
 
   useLayoutEffect(() => {
@@ -353,7 +356,9 @@ function Page({ t, useSessions, call, memory }) {
               <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}
           </div>}
           {latest ? <Merge {...{ doc, latest, t, shelf }} onAccept={acceptLatest}/>
-            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update }} onClose={() => setMode('edit')}/>
+            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update }} onClose={() => {
+              returnToText.current = true; setMode('edit')
+            }}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>
             : mode === 'preview' ? <PromptPreview t={t} rules={doc.rules}/>
             : isRule ? <RuleEditor {...{ t, doc, update, add, confirm, invalid }}/>

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { fileFormat, MAX_FILE_BYTES, storedText } from '../lib/format.js'
+import { fileFormat, formatSummary, MAX_FILE_BYTES, storedText } from '../lib/format.js'
 import { assemble, MAX_ACTIVE_BYTES, MAX_TOTAL_BYTES, ruleProblem } from '../lib/shared.js'
 import { fileInsights, insightLabels, ruleInsights } from '../ui/insights.js'
 
@@ -91,7 +91,7 @@ test('44 各种分隔符排列、补行、删行和末尾变更的结果在无�
         const normalized = s => s.slice(1).replace(/\r\n?/g, '\n')
         assert.equal(normalized(actual), after)
         if (normalized(expected) === after) assert.equal(actual, expected)
-        assert.equal(fileInsights(format, after).size, Buffer.byteLength(actual))
+        assert.deepEqual(fileInsights(format, after), { ...formatSummary(actual), size: Buffer.byteLength(actual) })
       }
     }
     cases = cases.flatMap(body => ['\n', '\r\n', '\r'].map(ending => body + '行' + ending))
@@ -118,6 +118,27 @@ test('45 按保存格式统计字节，新增行用首种分隔符，改动后�
     size: Buffer.byteLength('\uFEFF头\r\n🙂\n中\r文\r\n') })
   assert.equal(fileInsights(format, '').size, 3)
   assert.equal(fileInsights(fileFormat(''), '').size, 0)
+})
+
+test('混合换行预检与实际保存一致：连续空行避免 CR/LF 合并，超出原映射时恢复首种分隔符', () => {
+  for (const original of ['a\rb\nc', 'a\r\nb\nc', 'a\nb\rc', 'a\r\nb\r\nc\nd\r', '\r\nx\n'.repeat(262144)]) {
+    const format = fileFormat(original)
+    for (const text of ['\n\n', '\uFEFF\n\n\n\n', 'a\n\n\n\n\n\n\n🙂', 'a' + '\n'.repeat(300000)]) {
+      const stored = storedText(format, text)
+      assert.deepEqual(fileInsights(format, text), { ...formatSummary(stored), size: Buffer.byteLength(stored) })
+    }
+  }
+})
+
+test('大段连续空行预检按实际输出计量，区分合并保护与 CRLF 增量', () => {
+  for (const original of ['\r\n', '\ra\nb\r\n', '\r\na\rb\n', '\na\r\nb\r', '\r']) {
+    const format = fileFormat(original)
+    const text = '\uFEFF🙂' + '\n'.repeat(350000) + '中'.repeat(240000) + '\n'
+    const stored = storedText(format, text)
+    const body = Buffer.byteLength(text), size = Buffer.byteLength(stored)
+    assert.deepEqual(fileInsights(format, text), { ...formatSummary(stored), size, problem: 'insightFileOver',
+      details: { over: size - MAX_FILE_BYTES, body, bom: 3, extra: size - body - 3 } })
+  }
 })
 
 test('45 正好 1 MiB 可保存，多一个字节说明正文、BOM 和恢复换行各自的占用', () => {

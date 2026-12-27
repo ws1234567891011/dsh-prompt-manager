@@ -1,5 +1,5 @@
 import { assemble } from '../lib/shared.js'
-import { formatSummary, MAX_FILE_BYTES, storedText } from '../lib/format.js'
+import { MAX_FILE_BYTES, storedLayout } from '../lib/format.js'
 
 export const insightLabels = {
   insightBytes: ['UTF-8 字节', 'UTF-8 bytes'],
@@ -56,12 +56,12 @@ export function fileInsights(format, text) {
   if (!format) return { problem: 'insightUnknown' }
   if (text.includes('\0') || !text.isWellFormed()) return { problem: 'INVALID_TEXT' }
   const after = text.replace(/\r\n?/g, '\n')
-  const stored = storedText(format, after)
-  const size = bytes(stored)
-  const info = { ...formatSummary(stored), size }
+  const { extra, ...layout } = storedLayout(format, after)
+  const body = bytes(after), bom = layout.bom ? 3 : 0
+  const size = body + bom + extra
+  const info = { ...layout, size }
   if (size > MAX_FILE_BYTES) {
-    const body = bytes(after), bom = info.bom ? 3 : 0
-    return { ...info, problem: 'insightFileOver', details: { over: size - MAX_FILE_BYTES, body, bom, extra: size - body - bom } }
+    return { ...info, problem: 'insightFileOver', details: { over: size - MAX_FILE_BYTES, body, bom, extra } }
   }
   // The Host checks the input length before CRLF normalization as well.
   return text.length > MAX_FILE_BYTES ? { ...info, problem: 'insightInputLong' } : info

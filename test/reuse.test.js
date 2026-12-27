@@ -1,9 +1,11 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { fileFormat, MAX_FILE_BYTES } from '../lib/format.js'
 import { fileDoc, payload } from '../ui/model.js'
+import { reviewProblem } from '../ui/review.js'
 import { createDrafts, MAX_DRAFTS } from '../ui/drafts.js'
 import { sourceKey, createReuseReader, reuseChange, reuseDifference, reuseGroups, reuseLabels, reusePages,
-  reusePlan, reuseTargetIssue, sameFile, undoReuse } from '../ui/reuse.js'
+  reusePlan, reuseStatus, reuseTargetIssue, sameFile, undoReuse } from '../ui/reuse.js'
 
 function fixture() {
   const target = { id: 'a', workspaceId: 'A', path: 'D:\\repo\\AGENTS.md', scope: 'project', status: 'exists' }
@@ -157,6 +159,136 @@ test('按 UTF-8 字节拦截过大来源和超限追加，允许独立替换，�
   assert.equal(reuseChange(doc, full, 'replace', true).after.text, full.text)
   assert.equal(reusePlan(doc, { ...value, text: full.text + '!' }).issue, 'TOO_LARGE')
   for (const text of ['\ud800', 'a\0']) assert.equal(reusePlan(doc, { ...value, text }).issue, 'INVALID_TEXT')
+})
+
+test('按目标 BOM、CRLF 和段落间隔分别预检追加和替换；正好 1 MiB 可用，多一字节拒绝', () => {
+  const { doc, value } = fixture()
+  doc.file.format = fileFormat('\uFEFFsaved\r\n')
+  doc.text = 'a'
+  const before = structuredClone(doc)
+  // The source ends in LF. The target adds a BOM (3), a CR (1), and, for append, a + two CRLFs (5).
+  for (const [delta, appendOK, replaceOK] of [[-5, true, true], [-4, false, true], [0, false, true], [1, false, false]]) {
+    const source = { ...value, format: fileFormat('x\n'), text: 'x'.repeat(MAX_FILE_BYTES - 9 + delta) + '🙂\n' }
+    const plan = reusePlan(doc, source)
+    assert.equal(plan.replaceBytes, MAX_FILE_BYTES + delta)
+    assert.equal(plan.appendBytes, MAX_FILE_BYTES + 5 + delta)
+    assert.equal(plan.appendIssue, appendOK ? null : 'reuseLong')
+    assert.equal(plan.replaceIssue, replaceOK ? null : 'reuseReplaceLong')
+    for (const [action, ok] of [['append', appendOK], ['replace', replaceOK]]) {
+      assert.equal(typeof plan[action] === 'string', ok)
+      const change = reuseChange(doc, source, action, true)
+      assert.equal(!!change, ok)
+      if (change) assert.equal(reviewProblem(change.after), null)
+    }
+  }
+  assert.deepEqual(doc, before)
+})
+
+test('混合换行按目标行号还原；正文开头的 U+FEFF 与编码标记分别计费', () => {
+  const { doc, value } = fixture()
+  doc.file.format = fileFormat('a\r\nb\nc\r')
+  doc.text = '甲'
+  const source = { ...value, text: '\uFEFF中\n🚀\n' }
+  const plan = reusePlan(doc, source)
+  assert.equal(plan.replaceBytes, Buffer.byteLength('\uFEFF\uFEFF中\r\n🚀\n'))
+  assert.equal(plan.appendBytes, Buffer.byteLength('甲\r\n\n\uFEFF中\r🚀\r\n'))
+  assert.equal(plan.replace, source.text)
+  assert.equal(plan.append, '甲\n\n' + source.text)
+  const full = { ...value, text: '\uFEFF' + 'x'.repeat(MAX_FILE_BYTES - 5) }
+  assert.equal(reusePlan(doc, full).replaceBytes, MAX_FILE_BYTES + 1)
+  assert.equal(reuseChange(doc, full, 'replace', true), null)
+})
+
+test('无效或超长的目标草稿不能追加，仍可明确替换并撤销；不猜测旧主机的格式', () => {
+  const { doc, value } = fixture()
+  const legacy = reusePlan(doc, value)
+  assert.equal(legacy.appendBytes, undefined)
+  assert.equal(legacy.replaceBytes, undefined)
+  assert.equal(legacy.replace, value.text)
+  doc.file.format = fileFormat('')
+  for (const text of ['bad\0', '\uD800', 'a'.repeat(MAX_FILE_BYTES + 1)]) {
+    const draft = { ...doc, text }
+    assert.equal(reuseChange(draft, value, 'append'), null)
+    const change = reuseChange(draft, value, 'replace', true)
+    assert.equal(change.after.text, value.text)
+    assert.equal(undoReuse(change.after, change), draft)
+  }
+})
+
+test('当前项目登记信息加载中或失败时，已有的会话入口仍可作来源，不能借用工作区身份', async () => {
+  const { doc, listing, local, sessionId } = fixture()
+  const reader = createReuseReader()
+  for (const state of [{ pending: true }, { projectIssue: 'unavailable' }]) {
+    const group = { workspaceId: 'C', title: 'Current', path: listing.cwd, files: [], ...state }
+    const data = { ...listing, workspaces: [...listing.workspaces, group] }
+    const rows = reuseGroups(data, sessionId).filter(row => row.current)
+    assert.equal(rows.length, 1)
+    assert.deepEqual(rows[0].files, [local])
+    assert.equal(reuseGroups(data, null).some(row => row.current), false)
+    const calls = []
+    const call = (...args) => { calls.push(args); return { ...local, version: 'v', text: 'ok' } }
+    assert.equal((await reader.read({ doc, listing: data, sessionId, call }, local.id)).file.text, 'ok')
+    assert.deepEqual(calls, [['readFile', { sessionId, id: local.id }]])
+  }
+})
+
+test('索引、分批探测和重试不打断已选会话来源；切换至登记入口必须重新读取', async () => {
+  const { listing, global, local, sessionId } = fixture()
+  const doc = fileDoc({ ...global, version: 'base', text: 'global' }, sessionId)
+  const workspace = { workspaceId: 'C', title: '工作区', path: 'D:/work', files: [] }
+  const registered = { ...local, id: 'registered-c', workspaceId: 'C' }
+  const stages = [null, { pending: true }, { projectIssue: 'unavailable' }, { pending: true }, { files: [registered] }]
+    .map(state => ({ ...listing, indexPending: !state, workspaces: state ? [{ ...workspace, ...state }] : [] }))
+  const reader = createReuseReader(), calls = []
+  const call = (...args) => { calls.push(args); return { ...local, text: 'local', version: '1' } }
+  const groupKey = reuseGroups(stages[0], sessionId).find(g => g.current).key
+  let preview
+  for (const data of stages) {
+    const current = reuseGroups(data, sessionId, groupKey).filter(g => g.current)
+    assert.equal(current.length, 1)
+    assert.equal(current[0].key, groupKey)
+    assert.equal(current[0].sessionOnly, true)
+    assert.equal(current[0].workspaceId, undefined)
+    assert.deepEqual(current[0].files, [local])
+    const result = await reader.read({ doc, listing: data, sessionId, groupKey, call }, local.id, preview)
+    assert.equal(result.file?.text, 'local')
+    preview = result.file
+  }
+  const loaded = stages.at(-1), context = { doc, listing: loaded, sessionId, groupKey, call }
+  assert.deepEqual(reuseGroups(loaded, sessionId).find(g => g.current).files, [registered])
+  assert.deepEqual(await reader.read({ ...context, groupKey: 'workspace:C' }, local.id, preview), { error: 'reuseLost' })
+  assert.deepEqual(await reader.read(context, registered.id, preview), { error: 'reuseLost' })
+  assert.deepEqual(await reader.read({ ...context, sessionId: null }, local.id, preview), { error: 'reuseLost' })
+  for (const status of ['unavailable', 'missing']) {
+    const data = { ...loaded, workspaces: [{ ...workspace, files: [{ ...registered, status }] }] }
+    assert.deepEqual(await reader.read({ ...context, listing: data }, local.id, preview), { error: 'reuseLost' })
+  }
+  assert.deepEqual(calls, stages.map(() => ['readFile', { sessionId, id: local.id }]))
+})
+
+test('空来源、加载中、索引失败及项目部分不可用显示不同提示，已加载来源仍可使用', () => {
+  const { global } = fixture()
+  const status = data => {
+    const listing = { files: [], workspaces: [], ...data }
+    return reuseStatus(listing, reuseGroups(listing, 's'))
+  }
+  assert.equal(status({}), 'reuseEmpty')
+  assert.equal(status({ indexPending: true }), 'loadingProjects')
+  assert.equal(status({ files: [global], workspaces: [{ pending: true, files: [] }] }), 'loadingProjects')
+  assert.equal(status({ registryError: true }), 'registryError')
+  assert.equal(status({ files: [global], workspaces: [{ projectIssue: 'unavailable', files: [] }] }), 'reusePartial')
+  assert.equal(status({ files: [{ ...global, status: 'unavailable' }] }), 'reusePartial')
+  assert.equal(status({ files: [global] }), null)
+})
+
+test('追加含无效字符且替换也超限时，不提示用户执行不可用的操作', () => {
+  const { doc, value } = fixture()
+  doc.file.format = fileFormat('\uFEFFsaved')
+  const plan = reusePlan({ ...doc, text: '\0' }, { ...value, text: 'x'.repeat(MAX_FILE_BYTES) })
+  assert.equal(plan.appendIssue, 'INVALID_TEXT')
+  assert.equal(plan.replaceBytes, MAX_FILE_BYTES + 3)
+  assert.equal(plan.replace, null)
+  for (const text of reuseLabels.reuseInvalidDraft) assert.doesNotMatch(text, /替换|replace/i)
 })
 
 test('按草稿到来源的方向统计真正的行数，相邻增删合为一处，保留末行换行差异', () => {

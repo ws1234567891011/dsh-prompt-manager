@@ -8,6 +8,8 @@ import { createManager, rpcHandler } from '../lib/manager.js'
 import { searchEndpoints } from '../lib/search.js'
 import { fileFormat } from '../lib/format.js'
 import { fileInsights } from '../ui/insights.js'
+import { fileDoc } from '../ui/model.js'
+import { reuseChange, reusePlan } from '../ui/reuse.js'
 
 const MiB = 1024 * 1024
 
@@ -165,6 +167,33 @@ test('44–45 自检、主机预览、落盘和重读的字节数及格式一致
   await assert.rejects(service.save('s', id, file.version, text), { code: 'TOO_LARGE' })
   assert.equal(state.guards.length, 4)
   assert.equal(await readFile(path, 'utf8'), '\uFEFF')
+})
+
+test('复用预检与独立文件的主机预览、实际落盘大小一致，来源只读，超限时不提交', async t => {
+  const { service, state } = await fixture(t)
+  const [target, source] = (await service.list('s')).files.slice(-2)
+  const input = '第一行\n🙂\n\n尾\n'
+  await writeFile(source.path, input)
+  const saved = await service.read('s', source.id)
+  for (const action of ['replace', 'append']) {
+    await writeFile(target.path, '\uFEFF甲\r\n乙\n丙\r丁')
+    const opened = await service.read('s', target.id)
+    const doc = { ...fileDoc(opened, 's'), text: 'draft\n' }
+    const plan = reusePlan(doc, saved)
+    const { after } = reuseChange(doc, saved, action, true)
+    const args = ['s', target.id, opened.version, after.text]
+    assert.equal((await service.preview(...args)).size, plan[action + 'Bytes'])
+    assert.equal((await service.save(...args)).size, plan[action + 'Bytes'])
+    assert.equal((await readFile(target.path)).length, plan[action + 'Bytes'])
+    assert.equal((await service.read('s', target.id)).text, after.text)
+    assert.deepEqual(await service.read('s', source.id), saved)
+  }
+  const doc = fileDoc(await service.read('s', target.id), 's')
+  const large = { ...saved, text: 'x'.repeat(MiB - 2) }
+  assert.equal(reuseChange(doc, large, 'replace', true), null)
+  await assert.rejects(service.preview('s', target.id, doc.file.version, large.text), { code: 'TOO_LARGE' })
+  assert.equal(state.guards.length, 2)
+  assert.equal(await readFile(source.path, 'utf8'), input)
 })
 
 test('拒绝伪造的路径和切换会话、目录或项目根前的 id', async t => {

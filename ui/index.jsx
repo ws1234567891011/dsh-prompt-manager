@@ -144,7 +144,9 @@ function Page({ t, useSessions, call, memory }) {
 
   useLayoutEffect(() => {
     setQuestion(null); setListing(null); setDoc(null); returning.current = false
-    void load()
+    setChecked(null); setLatest(null); setError(null); setNotice(null)
+    if (sessionId === undefined) setBusy('switchingSession')
+    else void load()
     return () => { sequence.current++; registry.current++ }
   }, [sessionId])
 
@@ -229,7 +231,7 @@ function Page({ t, useSessions, call, memory }) {
       setValidation({ ...problem, doc: next }); setError(problem.code); return
     }
     // Never authorize a save from a different draft, including after a stale comparison.
-    run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc)), preview => {
+    run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc, sessionId)), preview => {
       const next = reviewed(doc, preview)
       shelf.track(next); setDoc(next); setChecked(preview.change === 'unchanged' ? null : next)
       setLatest(null); setMode('diff'); setInEditor(true)
@@ -278,13 +280,16 @@ function Page({ t, useSessions, call, memory }) {
     if (confirmed !== true && destructive(doc)) {
       return confirm(isRule ? t('revokeAll') : t('clearConfirm', { path: doc.file.path }), t(saveLabel), () => save(true))
     }
-    setChecked(null)
-    memory.save(() => run(async () => {
-      const result = await commitDraft(doc, sessionId, call)
-      shelf.forget(doc)
-      if (doc.proposal) await call('dismiss', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
-      return result
+    // A previous panel may still own the in-flight write. Consume the review
+    // only if this request actually starts; never queue a later automatic write.
+    void memory.save(() => run(() => {
+      setChecked(null)
+      return commitDraft(doc, sessionId, call)
     }, ({ value, verified }) => {
+      // Only the active page can retire its own reviewed draft, never a new
+      // edit or a copy restored after navigating away during the RPC.
+      if (!shelf.forget(doc)) { setError('UNKNOWN_SAVE'); return }
+      if (doc.proposal) void call('dismiss', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
       const suggestion = doc.proposal === listing.suggestion?.token ? null : listing.suggestion
       if (isRule) {
         setListing(current => ({ ...current, ...value, suggestion })); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
@@ -292,7 +297,7 @@ function Page({ t, useSessions, call, memory }) {
         setListing(current => ({ ...updateFileStatus(current, value), suggestion })); show(fileDoc(value, sessionId)); setNotice('savedFile')
       }
       if (verified) setNotice('verifiedSave')
-    }, 'saving'))
+    }, 'saving'), () => { setNotice(null); setError('SAVE_BUSY') })
   }
   function switchTab(tab) {
     if (tab === 'reuse') setChecked(null)
@@ -355,7 +360,7 @@ function Page({ t, useSessions, call, memory }) {
             : <FileEditor {...{ t, doc, update, invalid }}/>}
           {mode !== 'reuse' && <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
-            {!latest && <p>{t(isRule ? 'rulesNote' : 'fileNote')}</p>}
+            {!latest && <p>{t(isRule ? 'rulesNote' : sessionId === null ? 'defaultPolicyNote' : 'fileNote')}</p>}
             <div className="dpm-line dpm-actions">
               {latest ? <>
                 <Button onClick={() => confirm(t('discardQ'), t('useLatest'), () => acceptLatest())}>{t('useLatest')}</Button>

@@ -78,6 +78,7 @@ test('合入前要求来源 ID、路径、版本和正文全部匹配；失败�
   }
   assert.deepEqual(await verify(() => { throw { code: 'STALE_VERSION' } }), { error: 'reuseChanged' })
   assert.deepEqual(await verify(() => { throw { code: 'ACCESS_DENIED' } }), { error: 'ACCESS_DENIED' })
+  assert.deepEqual(await verify(() => { throw { code: 'FILE_ACCESS_DENIED' } }), { error: 'FILE_ACCESS_DENIED' })
   assert.deepEqual(await verify(() => { throw new Error('secret') }), { error: 'INTERNAL' })
 })
 

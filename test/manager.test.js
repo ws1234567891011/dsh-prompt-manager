@@ -104,6 +104,34 @@ test('所有项目只面向所有者页面，跨项目接口不接受任意路�
   assert.equal(degraded.value.files[0].id, file.id)
 })
 
+test('只有登记项目保存接收权限会话标识，不能传入目录、模式、策略或改写目标', async () => {
+  const { files, call } = setup()
+  const target = { id: 'a'.repeat(64), workspaceId: 'project' }
+  const input = { ...target, text: 'new', version: 'v1', policySessionId: sessionId }
+  const seen = []
+  files.save = async (...args) => { seen.push(args); return file }
+  assert.equal((await call('saveProjectFile', input)).ok, true)
+  assert.deepEqual(seen[0].slice(0, 5), [sessionId, target.id, 'v1', 'new', 'project'])
+  assert.ok(seen[0][5] instanceof AbortSignal)
+  for (const extra of [{ sessionId }, { path: '/' }, { mode: 'danger-full-access' }, { sandboxPolicy: {} },
+    { additionalWritableRoots: ['/'] }, { policySessionId: '' }, { policySessionId: 'x'.repeat(513) }]) {
+    assert.equal((await call('saveProjectFile', { ...input, ...extra })).error.code, 'INVALID_REQUEST')
+  }
+  assert.equal((await call('previewProjectFile', input)).error.code, 'INVALID_REQUEST')
+  assert.equal((await call('readProjectFile', { ...target, policySessionId: sessionId })).error.code, 'INVALID_REQUEST')
+  assert.equal((await call('saveFile', { sessionId, id: file.id, version: 'v1', text: 'x', policySessionId: 'other' })).error.code, 'INVALID_REQUEST')
+  assert.equal((await call('saveProjectFile', input, { principal: { kind: 'guest' } })).error.code, 'ACCESS_DENIED')
+  assert.equal(seen.length, 1)
+})
+
+test('规则存储未发布新版本时不更新生效内容，也不返回虚假的成功回执', async () => {
+  const { domain, manager, call } = setup()
+  domain.global.set = async () => {}
+  assert.equal((await call('saveRules', full)).error?.code, 'STORAGE_FAILED')
+  assert.equal(manager.prompt(), '')
+  assert.equal(domain.global.get().revision, 0)
+})
+
 test('项目索引和按批元数据只面向所有者，不对工具和访客开放', async () => {
   const { files, manager, call, run } = setup()
   files.indexProjects = () => [{ workspaceId: 'w', title: 'W', path: '/w' }]

@@ -1,6 +1,6 @@
 {
   "name": "@ws1234567891011/dsh-prompt-manager",
-  "version": "1.11.0",
+  "version": "1.11.1",
   "description": "Manage system rules and instruction files across all registered DeepSeek Harness projects.",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/ws1234567891011/dsh-prompt-manager.git" },

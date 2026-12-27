@@ -177,7 +177,7 @@ test('不同文件上限 128，命中上限 200；跨批次精确截断并释放
 })
 
 test('深层目录的不可读候选也受总量约束；去重后计算，空文件与占位不发正文请求', async () => {
-  const unavailable = { status: 'unavailable', reason: 'ACCESS_DENIED' }
+  const unavailable = { status: 'unavailable', reason: 'FILE_ACCESS_DENIED' }
   const duplicate = { ...unavailable, path: '/root/AGENTS.md' }
   const ctx = fixture([[{ status: 'missing' }, '', duplicate, duplicate, ...Array(256).fill(unavailable), 'x']])
   const pages = await collect(ctx)
@@ -185,6 +185,7 @@ test('深层目录的不可读候选也受总量约束；去重后计算，空�
   assert.equal(last.limit, 'files')
   assert.deepEqual(last.stats, { projects: 1, totalProjects: 1, files: 128, bytes: 0, hits: 0, skipped: 127, duplicates: 1 })
   assert.ok(pages.every(page => page.skipped.length <= 4))
+  assert.ok(pages.flatMap(page => page.skipped).every(item => item.reason === 'FILE_ACCESS_DENIED'))
   assert.equal(ctx.reads.length, 0)
 })
 

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { createFileService } from '../lib/files.js'
+import { createManager, rpcHandler } from '../lib/manager.js'
 import { searchEndpoints } from '../lib/search.js'
 import { fileFormat } from '../lib/format.js'
 import { fileInsights } from '../ui/insights.js'
@@ -35,6 +36,7 @@ async function fixture(t) {
   await writeFile(join(repo, '.git'), 'gitdir: ../worktree')
   const state = { cwd, remote: undefined, guards: [] }
   const fs = {
+    sandboxMode: 'read-only',
     lstat: metadata,
     async resolve(path) {
       return { displayPath: path, targetKey: 'opaque:' + path }
@@ -66,6 +68,8 @@ async function fixture(t) {
   }
   const ctx = {
     fs,
+    get: name => name === 'sandboxPolicy' ? ctx.sandboxPolicy : undefined,
+    sandboxPolicy: { resolve: ({ session } = {}) => ({ mode: 'danger-full-access', workspaceRoot: root, sessionId: session?.id }) },
     sessions: { get: id => ['s', 'other'].includes(id) ? { id } : undefined },
     workingDirectory: { get: () => state.cwd, host: () => state.remote },
   }
@@ -303,7 +307,7 @@ test('即使同名、同一物理文件或工作区与会话 ID 相同，也不�
   assert.equal(state.guards.length, 0)
 })
 
-test('已关闭或远程会话下仍可预览和保存非活动项目，并拒绝外部修改冲突', async t => {
+test('登记项目可独立预览；写入不借用已关闭或远程会话，未指定会话使用宿主默认策略', async t => {
   const { service, state, registry } = await projectsFixture(t)
   const [quiet] = await service.listProjects(null)
   const file = quiet.files[0]
@@ -312,15 +316,91 @@ test('已关闭或远程会话下仍可预览和保存非活动项目，并拒�
   assert.deepEqual(await service.preview(null, file.id, null, '你好', 'quiet'), { before: '', after: '你好', change: 'create', size: 6, format: fileFormat('你好') })
   assert.equal(await metadata(file.path), undefined)
   state.remote = { id: 'far', cwd: '/remote' }
-  const saved = await service.save('s', file.id, null, '本地', 'quiet')
+  await assert.rejects(service.save('s', file.id, null, '本地', 'quiet'), { code: 'SESSION_UNAVAILABLE' })
+  assert.equal(state.guards.length, 0)
+  const saved = await service.save(null, file.id, null, '本地', 'quiet')
   assert.deepEqual(saved, await service.read(null, file.id, 'quiet'))
   registry.get('quiet').title = '改名不影响文件身份'
-  const updated = await service.save('closed', file.id, saved.version, '更新规则', 'quiet')
+  await assert.rejects(service.save('closed', file.id, saved.version, '更新规则', 'quiet'), { code: 'SESSION_UNAVAILABLE' })
+  const updated = await service.save(null, file.id, saved.version, '更新规则', 'quiet')
   assert.equal(updated.workspaceTitle, registry.get('quiet').title)
   assert.equal(updated.id, file.id)
   await writeFile(file.path, 'external edit')
   await assert.rejects(service.save(null, file.id, updated.version, '覆盖', 'quiet'), { code: 'STALE_VERSION' })
   assert.equal(await readFile(file.path, 'utf8'), 'external edit')
+})
+
+test('全局、当前目录和登记项目透传同一个主机会话策略快照，含附加目录和取消信号', async t => {
+  const { ctx, service, cwd, homes, inactive } = await projectsFixture(t)
+  const global = (await service.list('s')).files[0]
+  const local = (await service.list('s')).files.at(-1)
+  const other = (await service.describeProject('quiet')).files[0]
+  const policy = Object.freeze({ mode: 'workspace-write', workspaceRoot: cwd, sessionId: 's',
+    additionalWritableRoots: Object.freeze([homes.dshHome, inactive]) })
+  const lookups = [], writes = []
+  ctx.sandboxPolicy.resolve = request => { lookups.push(request); return policy }
+  const write = ctx.fs.writeBytes
+  ctx.fs.writeBytes = async (...args) => { writes.push(args); return write(...args) }
+  const { signal } = new AbortController()
+  for (const file of [global, local, other]) {
+    const { id, workspaceId } = file
+    await service.preview('s', id, null, 'one', workspaceId, signal)
+    const first = await service.save('s', id, null, 'one', workspaceId, signal)
+    await service.save('s', id, first.version, 'one', workspaceId, signal)
+    const second = await service.save('s', id, first.version, 'two', workspaceId, signal)
+    assert.deepEqual(await service.read('s', id, workspaceId), second)
+  }
+  assert.equal(writes.length, 6)
+  for (const args of writes) { assert.equal(args[3], signal); assert.equal(args[4], policy) }
+  assert.deepEqual(lookups, Array(6).fill({ session: { id: 's' } }))
+})
+
+test('排队结束才解析权限：主会话收紧为只读时不能按较宽的默认权限写入', async t => {
+  const { ctx, service, state, cwd } = await projectsFixture(t)
+  const file = (await service.describeProject('quiet')).files[0]
+  const entered = Promise.withResolvers(), release = Promise.withResolvers()
+  let stored = { revision: 0, rules: [] }, mode = 'danger-full-access'
+  const rpc = rpcHandler(createManager({ global: { get: () => stored, set: async next => {
+    entered.resolve(); await release.promise; stored = next
+  } } }, service))
+  const owner = { principal: { kind: 'owner' } }
+  ctx.sandboxPolicy.resolve = ({ session } = {}) => ({ mode: session ? mode : 'danger-full-access', workspaceRoot: cwd, sessionId: session?.id })
+  const first = rpc('saveRules', { revision: 0, rules: [{ id: 'a', name: 'a', text: 'a', enabled: false }] }, undefined, owner)
+  await entered.promise
+  const pending = rpc('saveProjectFile', { policySessionId: 's', workspaceId: 'quiet', id: file.id, version: null, text: 'new' }, undefined, owner)
+  mode = 'read-only'; release.resolve()
+  assert.equal((await first).ok, true)
+  assert.equal((await pending).error?.code, 'READ_ONLY')
+  assert.equal(state.guards.length, 0)
+  assert.equal(await metadata(file.path), undefined)
+})
+
+test('无效会话、授权异常与越界均不回退；区分系统拒绝和发布后的核验失败', async t => {
+  const { ctx, service, state, cwd } = await fixture(t)
+  const [file] = (await service.list('s')).files
+  const save = (session = 's') => service.save(session, file.id, null, 'mine')
+  await assert.rejects(save('closed'), { code: 'SESSION_UNAVAILABLE' })
+  state.remote = { id: 'remote' }
+  await assert.rejects(save(), { code: 'SESSION_UNAVAILABLE' })
+  state.remote = undefined
+  for (const resolve of [() => undefined, () => { throw Error('private') }, () => ({ mode: 'unknown' }),
+    () => ({ mode: 'danger-full-access', workspaceRoot: cwd, sessionId: 'other' })]) {
+    ctx.sandboxPolicy.resolve = resolve
+    await assert.rejects(save(), { code: 'POLICY_UNAVAILABLE' })
+  }
+  ctx.sandboxPolicy.resolve = ({ session } = {}) => ({ mode: session ? 'workspace-write' : 'read-only', workspaceRoot: cwd, sessionId: session?.id })
+  await assert.rejects(save(null), { code: 'READ_ONLY' })
+  const write = ctx.fs.writeBytes
+  for (const [cause, code] of [['FS_SANDBOX_DENIED', 'OUTSIDE_WORKSPACE'], ['FS_PERMISSION_DENIED', 'FILE_ACCESS_DENIED'], ['EPERM', 'FILE_ACCESS_DENIED']]) {
+    ctx.fs.writeBytes = async () => { throw Object.assign(Error('private'), { code: cause }) }
+    await assert.rejects(save(), { code })
+  }
+  assert.equal(state.guards.length, 0)
+  ctx.fs.writeBytes = write
+  ctx.fs.readBytes = async () => { throw Object.assign(Error('private'), { code: 'EACCES' }) }
+  await assert.rejects(save(), { code: 'UNKNOWN_SAVE' })
+  assert.equal(await readFile(file.path, 'utf8'), 'mine')
+  assert.equal(state.guards.length, 1)
 })
 
 test('工作区迁移、失效、路径被重定向或注册撤销时旧 ID 失效', async t => {

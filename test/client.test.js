@@ -12,9 +12,16 @@ const off = { id: '3', name: 'C', text: 'omitted', enabled: false }
 test('只定位主会话；不回退到其他标签、后台会话或任意工作区', () => {
   const other = { id: 'background', retainedBy: { sidebar: 1 } }
   const main = { id: 'selected', retainedBy: { mainView: 1 } }
+  assert.equal(mainSession({ phase: 'pending', byId: {} }), undefined)
+  assert.equal(mainSession({ phase: 'pending', byId: { main } }), undefined)
+  assert.equal(mainSession({ phase: 'ready', byId: {} }), null)
+  assert.equal(mainSession({ phase: 'ready', byId: { other, main } }), 'selected')
   assert.equal(mainSession({ byId: {} }), null)
   assert.equal(mainSession({ byId: { other } }), null)
   assert.equal(mainSession({ byId: { other, main } }), 'selected')
+  const incoming = { id: 'incoming', retainedBy: { mainView: 1 } }
+  assert.equal(mainSession({ byId: { main, incoming } }), undefined)
+  assert.equal(mainSession({ byId: { incoming, main } }), undefined)
 })
 
 test('切换选中规则不改数据；排序、启停和未启用的改动均能在提交前辨认', () => {

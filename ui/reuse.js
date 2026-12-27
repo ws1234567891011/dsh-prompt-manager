@@ -94,7 +94,7 @@ export function createReuseReader() {
         return error ? { error } : { file: value }
       } catch (err) {
         if (sequence !== ticket) return null
-        const known = ['INVALID_FILE', 'UNSAFE_PATH', 'NOT_FILE', 'TOO_LARGE', 'INVALID_TEXT', 'ACCESS_DENIED', 'IO_ERROR', 'CANCELLED']
+        const known = ['INVALID_FILE', 'UNSAFE_PATH', 'NOT_FILE', 'TOO_LARGE', 'INVALID_TEXT', 'ACCESS_DENIED', 'FILE_ACCESS_DENIED', 'IO_ERROR', 'CANCELLED']
         return { error: err?.code === 'STALE_VERSION' ? 'reuseChanged' : known.includes(err?.code) ? err.code : 'INTERNAL' }
       }
     },

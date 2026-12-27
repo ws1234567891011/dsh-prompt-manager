@@ -2,7 +2,11 @@ import { diffLines } from 'diff'
 import { assemble, sameRules } from '../lib/shared.js'
 
 export function mainSession(state) {
-  return Object.values(state.byId).find(item => (item.retainedBy.mainView ?? 0) > 0)?.id ?? null
+  // An initial snapshot or a navigation handoff is NOT the sessionless
+  // state. Do not use a retained view or the deployment fallback yet.
+  if (state.phase === 'pending') return undefined
+  const views = Object.values(state.byId).filter(item => (item.retainedBy.mainView ?? 0) > 0)
+  return views.length > 1 ? undefined : views[0]?.id ?? null
 }
 
 export const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path
@@ -91,9 +95,10 @@ export function destructive(doc) {
   return doc.file.version !== null && doc.file.text.length > 0 && !doc.text.trim()
 }
 
-export function payload(doc) {
+export function payload(doc, sessionId = doc.sessionId) {
   if (doc.kind === 'rules') return { revision: doc.revision, rules: doc.rules }
-  return { ...fileTarget(doc.file, doc.sessionId), version: doc.file.version, text: doc.text }
+  if (!doc.file.workspaceId && doc.file.scope !== 'global' && doc.sessionId !== sessionId) throw { code: 'sessionChanged' }
+  return { ...fileTarget(doc.file, sessionId), version: doc.file.version, text: doc.text }
 }
 
 export function move(rules, index, by) {

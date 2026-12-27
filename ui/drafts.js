@@ -1,8 +1,76 @@
-import { changed, pathKey } from './model.js'
+import { changed, fileDoc, fileEndpoint, fileTarget, pathKey, rulesDoc } from './model.js'
 
 export const MAX_DRAFTS = 8
 export const draftKey = doc => doc.kind === 'rules' ? 'rules' : pathKey(doc.file.path)
 export const positionKey = doc => doc?.kind === 'rules' ? `rules:${doc.selected}` : doc && draftKey(doc)
+
+// Unlike the save comparison, a merge must distinguish even untrimmed names.
+const exactRules = (a, b) => a === b || (a.length === b.length && a.every((r, i) =>
+  r.id === b[i].id && r.name === b[i].name && r.enabled === b[i].enabled && r.text === b[i].text))
+const ruleSnapshot = ({ revision, rules }) => ({ revision, rules })
+export const sameEntry = (a, b) => a.id === b.id && a.path === b.path && a.workspaceId === b.workspaceId && a.scope === b.scope
+const sameVersion = (a, b) => a.version === b.version && a.text === b.text
+
+export function sameDraft(a, b) {
+  if (a.kind !== b.kind || a.proposal !== b.proposal || a.proposedIn !== b.proposedIn) return false
+  if (a.kind === 'rules') return a.revision === b.revision && exactRules(a.base, b.base) && exactRules(a.rules, b.rules)
+  return a.text === b.text && sameVersion(a.file, b.file)
+}
+
+// Never keep the session's file list, working directory or suggestion in a rules comparison.
+export async function readComparison(doc, sessionId, call) {
+  if (sessionId === undefined) throw { code: 'SESSION_UNAVAILABLE' }
+  if (doc.kind === 'rules') {
+    const value = await call('list', { sessionId })
+    if (!Number.isSafeInteger(value?.revision) || value.revision < doc.revision || !Array.isArray(value.rules)) {
+      throw { code: 'STORAGE_FAILED' }
+    }
+    return ruleSnapshot(value)
+  }
+  const file = doc.file
+  if (!file.workspaceId && file.scope === 'project' && doc.sessionId !== sessionId) throw { code: 'sessionChanged' }
+  const value = await call(fileEndpoint('read', file), fileTarget(file, sessionId))
+  if (!value || !sameEntry(file, value)) throw { code: 'INVALID_FILE' }
+  if (typeof value.text !== 'string' || !(value.status === 'missing' && value.version === null && value.text === '' ||
+      value.status === 'exists' && typeof value.version === 'string' && value.version)) throw { code: 'IO_ERROR' }
+  return value
+}
+
+// A panel refresh is not a remount: a clean document is a selection too.
+// Only a new mount (no argument) may pick the most recently edited draft.
+export function listingTarget(shelf, listing, active = shelf.last()) {
+  if (active?.file) return shelf.get(active) ?? active
+  return shelf.entries.get('rules') ?? rulesDoc(listing, active?.selected)
+}
+
+// An unsuccessful refresh leaves the old editor open, not a fresh copy.
+export function canResumeEntry(doc, file, requestError) {
+  if (!doc?.file || !sameEntry(doc.file, file) || doc.file.status !== file.status) return false
+  const failed = requestError?.file
+  return !failed || failed.id !== file.id || failed.path !== file.path || failed.workspaceId !== file.workspaceId
+}
+
+// Opening another file is transactional. Read and verify its entry before
+// switching editors; a read failure is never a conflict on the old draft.
+export async function openEntry(shelf, file, sessionId, call) {
+  // Project search hits carry selectors, not a full library entry.
+  const entry = file.workspaceId && !file.scope ? { ...file, scope: 'project' } : file
+  const value = await readComparison({ kind: 'file', file: entry, sessionId }, sessionId, call)
+  const draft = shelf.get({ file: value })
+  const next = draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId)
+  return { value, next, issue: draft ? shelf.issue(next, value) : null }
+}
+
+// A clean merge retires the draft just like a discard. Never present an old
+// comparison as current if another editor saved while the user was choosing.
+export async function reloadComparison(doc, compared, sessionId, call, keepResult = false) {
+  const fresh = await readComparison(doc, sessionId, call)
+  if (doc.kind === 'rules' && fresh.revision < compared.revision) throw { code: 'STORAGE_FAILED' }
+  if (keepResult && !(doc.kind === 'rules'
+    ? fresh.revision === compared.revision && exactRules(fresh.rules, compared.rules)
+    : sameVersion(fresh, compared))) throw { code: 'mergeAdvanced' }
+  return { fresh, next: doc.kind === 'rules' ? rulesDoc(fresh, doc.selected) : fileDoc(fresh, sessionId) }
+}
 
 // One shelf per mounted plugin, never persisted or shared between windows.
 export function createDrafts() {
@@ -16,23 +84,39 @@ export function createDrafts() {
     } else positions.delete(key)
     return true
   }
+  function paused(doc, comparison) {
+    const saved = merges.get(draftKey(doc))
+    if (!saved || !sameDraft(saved.doc, doc)) return null
+    const { latest, state } = saved
+    if (doc.kind === 'rules') {
+      if (comparison && (latest.revision !== comparison.revision || !exactRules(latest.rules, comparison.rules))) return null
+      return { latest, state }
+    }
+    if (comparison && (!sameEntry(doc.file, comparison) || !sameVersion(latest, comparison))) return null
+    // Preserve the original version and bytes but use only the newly authorized entry.
+    const { id, scope, path, directory, workspaceId, workspaceTitle } = doc.file
+    return { latest: { ...latest, id, scope, path, directory, workspaceId, workspaceTitle }, state }
+  }
   return {
-    entries, positions, forget,
+    entries, positions, forget, paused,
     // Retain the exact comparison snapshot, never replay hunk indexes on a new version.
     pause(doc, latest, state) {
       const key = draftKey(doc)
-      if (doc.kind === 'file' && entries.get(key) === doc) merges.set(key, { doc, latest, state })
+      if (entries.get(key) !== doc) return
+      // File plans preserve a possibly timed-out diff. Rule plans are deterministic;
+      // rebuild them on resume to avoid retaining a closure over a previous session.
+      if (doc.kind === 'rules') merges.set(key, { doc, latest: ruleSnapshot(latest), state: { choices: state.choices } })
+      else if (sameEntry(doc.file, latest)) merges.set(key, { doc, latest, state })
     },
-    paused(doc) {
-      if (doc.kind !== 'file') return null
-      const saved = merges.get(draftKey(doc))
-      if (!saved || saved.doc.text !== doc.text || saved.doc.file.version !== doc.file.version ||
-          saved.doc.file.text !== doc.file.text) return null
-      // Preserve the saved version and bytes but retain only the newly authorized entry.
-      const { id, scope, path, directory, workspaceId, workspaceTitle } = doc.file
-      return { latest: { ...saved.latest, id, scope, path, directory, workspaceId, workspaceTitle }, state: saved.state }
+    issue(doc, fresh) {
+      if (doc.kind === 'file' && !sameEntry(doc.file, fresh)) return 'INVALID_FILE'
+      if (!paused(doc)) return restoreIssue(doc, fresh)
+      return paused(doc, fresh) ? null : 'mergeAdvanced'
     },
-    finish(doc) { merges.delete(draftKey(doc)) },
+    finish(doc) {
+      const key = draftKey(doc)
+      if (entries.get(key) === doc) merges.delete(key)
+    },
     get: doc => entries.get(draftKey(doc)),
     last: () => Array.from(entries.values()).at(-1),
     track(doc) {
@@ -42,6 +126,7 @@ export function createDrafts() {
         return true
       }
       if (entries.size >= MAX_DRAFTS && !entries.has(key)) return false
+      if (merges.has(key) && !sameDraft(merges.get(key).doc, doc)) merges.delete(key)
       entries.delete(key); entries.set(key, doc)
       return true
     },

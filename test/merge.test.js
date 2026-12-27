@@ -1,8 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fileDoc, rulesDoc, payload } from '../ui/model.js'
-import { planMerge, restoreMerge } from '../ui/merge.js'
-import { createDrafts, viaEntry } from '../ui/drafts.js'
+import { mergeDecision, planMerge, restoreMerge } from '../ui/merge.js'
+import { createDrafts, viaEntry, readComparison, reloadComparison } from '../ui/drafts.js'
 
 const rule = (id, extra = {}) => ({ id, name: id, enabled: false, text: id, ...extra })
 const a = rule('a'), b = rule('b'), c = rule('c')
@@ -105,4 +105,114 @@ test('手工编辑绑定原始草稿与对比版本；跨入口恢复也不会�
   assert.equal(shelf.paused({ ...alias, text: 'new draft' }), null)
   shelf.finish(alias); assert.equal(shelf.paused(doc), null)
   shelf.pause(alias, saved.latest, state); shelf.forget(alias); assert.equal(shelf.paused(alias), null)
+})
+
+test('切换文件和选中规则后恢复逐项选择，只保存规则快照，不把旧会话的目录或建议带到新会话', () => {
+  const shelf = createDrafts()
+  const doc = { ...original, rules: [rule('a', { name: 'mine', text: 'mine' }), b, c] }
+  const latest = { revision: 2, rules: [rule('a', { name: 'remote', text: 'remote' }), b, c],
+    cwd: '/old', files: [file], suggestion: { token: 'private' } }
+  const plan = planMerge(doc, latest)
+  shelf.track(doc); shelf.pause(doc, latest, { plan, choices: { 0: 'draft' }, edits: {} })
+  shelf.track({ ...fileDoc(file, 'new'), text: 'another' })
+  const next = { ...doc, selected: 'c' }
+  shelf.track(next)
+  const saved = shelf.paused(next)
+  assert.deepEqual(saved.latest, { revision: 2, rules: latest.rules })
+  assert.deepEqual(saved.state, { choices: { 0: 'draft' } })
+  const restored = restoreMerge(next, saved.latest, saved.state)
+  assert.equal(restored.resolve(saved.state.choices), null)
+  const merged = restored.resolve({ ...saved.state.choices, 1: 'latest' })
+  assert.equal(merged.selected, 'c'); assert.equal(merged.proposal, 'token')
+  assert.equal('file' in merged, false); assert.equal('sessionId' in merged, false)
+  assert.deepEqual(payload(merged), { revision: 2, rules: [rule('a', { name: 'mine', text: 'remote' }), b, c] })
+  assert.equal(shelf.paused(next, { ...latest, revision: 3 }), null)
+  assert.equal(shelf.paused(next, { ...latest, rules: [a, b, c] }), null)
+  shelf.finish(doc); assert.ok(shelf.paused(next))
+  shelf.finish(next); assert.equal(shelf.paused(next), null)
+  assert.equal(shelf.get(next), next)
+})
+
+test('合并选择不跨规则版本、顺序、字段、建议或草稿替换复用，改回原内容也不会复活旧选择', () => {
+  const shelf = createDrafts(), doc = { ...original, rules: [rule('a', { text: 'mine' }), b, c] }
+  const latest = { revision: 2, rules: [rule('a', { text: 'remote' }), b, c] }
+  const state = { plan: planMerge(doc, latest), choices: ['latest'] }
+  for (const patch of [{ revision: 2 }, { proposal: 'other' }, { proposedIn: 'other' }, { base: [c, b, a] },
+    { rules: [b, doc.rules[0], c] }, ...[{ name: ' a ' }, { enabled: true }, { text: 'new' }, { id: 'other' }]
+      .map(fields => ({ rules: [{ ...doc.rules[0], ...fields }, b, c] }))]) {
+    shelf.track(doc); shelf.pause(doc, latest, state)
+    assert.ok(shelf.paused(doc))
+    const edit = { ...doc, ...patch }
+    assert.equal(shelf.paused(edit), null)
+    shelf.track(edit); shelf.track(doc)
+    assert.equal(shelf.paused(doc), null)
+  }
+  shelf.pause(doc, latest, state); shelf.forget(doc)
+  assert.equal(shelf.paused(doc), null)
+})
+
+test('放弃前按当前入口重读，失败时不丢弃草稿或合并选择，不采纳越界和旧会话数据', async () => {
+  const shelf = createDrafts()
+  const doc = { ...original, rules: [rule('a', { text: 'mine' }), b, c] }
+  const latest = { revision: 2, rules: [rule('a', { text: 'remote' }), b, c] }
+  shelf.track(doc); shelf.pause(doc, latest, { choices: ['latest'] })
+  await assert.rejects(readComparison(doc, 'new', async () => { throw Error('offline') }), /offline/)
+  assert.equal(shelf.get(doc), doc); assert.ok(shelf.paused(doc))
+  const fresh = await readComparison(doc, 'new', async (op, input) => {
+    assert.equal(op, 'list'); assert.deepEqual(input, { sessionId: 'new' })
+    return { ...latest, revision: 3, cwd: '/new', suggestion: { token: 'private' } }
+  })
+  assert.deepEqual(fresh, { revision: 3, rules: latest.rules })
+  const draft = { ...fileDoc(file, 'old'), text: 'mine' }
+  assert.deepEqual(await readComparison(draft, 'new', async (op, input) => {
+    assert.equal(op, 'readProjectFile'); assert.deepEqual(input, { workspaceId: 'one', id: 'x' })
+    return { ...file, version: '3' }
+  }), { ...file, version: '3' })
+  for (const patch of [{ id: 'other' }, { path: '/other' }, { workspaceId: 'other' }]) {
+    await assert.rejects(readComparison(draft, 'new', async () => ({ ...file, ...patch })), { code: 'INVALID_FILE' })
+  }
+  await assert.rejects(readComparison({ ...draft, file: { ...file, scope: 'project', workspaceId: undefined } }, 'new',
+    () => assert.fail()), { code: 'sessionChanged' })
+})
+
+test('无变化的规则、文件或已删除文件都必须确认采用；仍有更改时只生成草稿', () => {
+  const plans = [rules([{ ...a, text: 'theirs' }], [{ ...a, text: 'mine' }]), texts('theirs', 'mine'),
+    planMerge({ ...fileDoc(file, 's'), text: 'mine' }, { ...file, status: 'missing', text: '', version: null })]
+  for (const plan of plans) {
+    assert.equal(mergeDecision(plan.resolve()), null)
+    assert.deepEqual(mergeDecision(plan.resolve(['latest'])),
+      { label: 'mergeAdopt', hint: 'mergeSame', question: 'mergeAdoptQuestion' })
+    assert.deepEqual(mergeDecision(plan.resolve(['draft'])), { label: 'mergeAccept', hint: 'mergeHint' })
+  }
+})
+
+test('采用对比版本只重读当前目标，版本或正文变化时保留手动编辑；主动重载可读取之后的版本', async () => {
+  const shelf = createDrafts(), doc = { ...fileDoc(file, 's'), text: 'mine' }
+  const latest = { ...file, text: 'theirs', version: 'v2' }
+  const state = { plan: planMerge(doc, latest), choices: ['latest'], edits: [{ text: 'unsaved edit' }] }
+  shelf.track(doc); shelf.pause(doc, latest, state)
+  for (const newer of [{ ...latest, version: 'v3' }, { ...latest, text: 'different' }]) {
+    assert.equal(shelf.issue(doc, newer), 'mergeAdvanced')
+    await assert.rejects(reloadComparison(doc, latest, 's', async () => newer, true), { code: 'mergeAdvanced' })
+    assert.equal(shelf.get(doc), doc)
+    assert.equal(shelf.paused(doc).state.edits[0].text, 'unsaved edit')
+    assert.deepEqual((await reloadComparison(doc, latest, 's', async () => newer)).next, fileDoc(newer, 's'))
+  }
+  const result = await reloadComparison(doc, latest, 's', async (op, args) => {
+    assert.equal(op, 'readProjectFile'); assert.deepEqual(args, { id: file.id, workspaceId: file.workspaceId })
+    return latest
+  }, true)
+  assert.deepEqual(result.next, fileDoc(latest, 's'))
+  assert.equal(shelf.issue(doc, latest), null)
+  assert.equal(shelf.issue(doc, { ...latest, id: 'other' }), 'INVALID_FILE')
+})
+
+test('采用规则快照核对版本和全部字段，禁止回退或沿用其他会话信息', async () => {
+  const doc = { ...original, rules: [a, b] }, latest = { revision: 4, rules: [b, a] }
+  for (const value of [{ ...latest, revision: 5 }, { ...latest, rules: [b, { ...a, name: ' a ' }] }]) {
+    await assert.rejects(reloadComparison(doc, latest, 's', async () => value, true), { code: 'mergeAdvanced' })
+  }
+  await assert.rejects(reloadComparison(doc, latest, 's', async () => ({ ...latest, revision: 3 })), { code: 'STORAGE_FAILED' })
+  const result = await reloadComparison(doc, latest, 's', async () => ({ ...latest, cwd: '/old' }), true)
+  assert.deepEqual(result, { fresh: latest, next: rulesDoc(latest, 'b') })
 })

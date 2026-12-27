@@ -38,7 +38,7 @@ function BulkReview({ t, review, total, cancel, confirm }) {
   </dialog>
 }
 
-export function RuleList({ t, rulesDoc, active, select, add, onChange }) {
+export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRules }) {
   const { rules, selected, revision } = rulesDoc
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('all')
@@ -59,7 +59,7 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange }) {
     if (ids.length < checked.size) setChecked(new Set(ids))
     if (stale) { setReview(null); setProblem('bulkStale') }
   }, [ids, visible, checked, stale])
-  useLayoutEffect(() => { setChecked(new Set()) }, [revision])
+  useLayoutEffect(() => { setChecked(new Set()); setReview(null) }, [revision, mergingRules])
 
   function filter(nextQuery = '', nextStatus = 'all') {
     setQuery(nextQuery); setStatus(nextStatus); setChecked(new Set()); setProblem(null); setReview(null)
@@ -86,6 +86,11 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange }) {
     if (result.problem) { setProblem(result.problem); return }
     if (onChange(result.doc)) setChecked(new Set())
   }
+  if (mergingRules) return <section className="dpm-group dpm-rules">
+    <h3>{t('rules')}</h3>
+    <button type="button" className="dpm-row dpm-add" aria-pressed={active} onClick={() => select(selected)}>{t('mergeResume')}</button>
+    <p>{t('mergeLocked')}</p>
+  </section>
   return <section className="dpm-group dpm-rules">
     <style>{style}</style>
     <h3>{t('rules')}<span aria-live="polite">{filtering ? `${visible.length} / ${rules.length}` : rules.length}</span></h3>

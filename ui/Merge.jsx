@@ -1,28 +1,32 @@
 import React, { useMemo, useState } from 'react'
 import { Button } from './components.jsx'
-import { restoreMerge } from './merge.js'
+import { mergeDecision, restoreMerge } from './merge.js'
 import style from './merge.css'
 
 const sides = [['base', 'mergeBase'], ['latest', 'latest'], ['draft', 'mergeDraft']]
 
-function Columns({ values, t, render, choice, choose }) {
+function Columns({ values, t, render, choice, choose, restored }) {
   return <div className="dpm-merge-columns">
-    {sides.map(([side, label]) => <div key={side}>
-      {choose && side !== 'base'
-        ? <Button aria-pressed={choice === side} onClick={() => choose(side)}>{choice === side && '✓ '}{t(label)}</Button>
-        : <h3>{t(label)}</h3>}
-      {render(values[side])}
-    </div>)}
+    {sides.map(([side, key]) => {
+      const label = restored && side === 'latest' ? 'mergeSnapshot' : key
+      return <div key={side}>
+        {choose && side !== 'base'
+          ? <Button aria-pressed={choice === side} onClick={() => choose(side)}>{choice === side && '✓ '}{t(label)}</Button>
+          : <h3>{t(label)}</h3>}
+        {render(values[side])}
+      </div>
+    })}
   </div>
 }
 
-export function Merge({ doc, latest, t, shelf, onAccept }) {
-  const saved = useMemo(() => shelf.paused(doc)?.state, [shelf, doc, latest])
+export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
+  const saved = useMemo(() => shelf.paused(doc, latest)?.state, [shelf, doc, latest])
   const plan = useMemo(() => restoreMerge(doc, latest, saved), [doc, latest, saved])
   const [state, setState] = useState({})
   const current = state.plan === plan ? state : saved
   const choices = current?.choices ?? {}, edits = current?.edits ?? {}
   const merged = plan.resolve(choices)
+  const decision = mergeDecision(merged)
   const pending = plan.conflicts.filter((_, i) => choices[i] === undefined || choices[i] === 'manual').length
   if (plan.error) return <p role="alert" className="dpm-red">{t(plan.error)}</p>
 
@@ -42,7 +46,7 @@ export function Merge({ doc, latest, t, shelf, onAccept }) {
   return <section className="dpm-merge">
     <style>{style}</style>
     {saved && <p role="status">{t('mergePaused')}</p>}
-    {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} {...{ t, render }}/>}
+    {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} restored={!!saved} {...{ t, render }}/>}
     <div className="dpm-line"><strong role="status">{pending ? t('mergePending', { count: pending }) : t('mergeReady')}</strong></div>
     {plan.conflicts.map((conflict, i) => {
       const { field, id, start, end } = conflict
@@ -56,7 +60,7 @@ export function Merge({ doc, latest, t, shelf, onAccept }) {
       }
       return <fieldset key={i} className="dpm-merge-item">
         <legend>{i + 1}. {id && `${names.get(id)} · ${id} / `}{heading}</legend>
-        <Columns values={conflict} {...{ t, render, choice, choose }}/>
+        <Columns values={conflict} restored={!!saved} {...{ t, render, choice, choose }}/>
         {conflict.editable && <Button aria-pressed={manual} onClick={() => choose(edits[i] ?? 'manual')}>
           {manual && '✓ '}{t('mergeManual')}</Button>}
         {manual && <><p>{t('mergeManualNote')}</p><textarea aria-label={`${t('mergeManual')} · ${heading}`} spellCheck={false}
@@ -65,8 +69,9 @@ export function Merge({ doc, latest, t, shelf, onAccept }) {
     })}
     {merged && <details><summary>{t('mergeResult')}</summary>
       {render(files ? (merged.editing ? merged.text : undefined) : merged.rules)}</details>}
-    <div className="dpm-line dpm-actions"><p className="dpm-flex">{t('mergeHint')}</p>
-      <Button variant="primary" disabled={!merged} onClick={() => merged && onAccept(merged)}>{t('mergeAccept')}</Button>
+    <div className="dpm-line dpm-actions"><p className="dpm-flex">{t(decision?.hint ?? 'mergeHint')}</p>
+      <Button variant={decision?.question ? '' : 'primary'} disabled={!decision || (!!decision.question && blockAdopt)}
+        onClick={() => merged && onAccept(merged)}>{t(decision?.label ?? 'mergeAccept')}</Button>
     </div>
   </section>
 }

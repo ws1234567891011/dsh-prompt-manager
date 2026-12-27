@@ -3,10 +3,22 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { ruleProblem, MAX_ACTIVE_BYTES, MAX_RULES, MAX_TOTAL_BYTES } from '../lib/shared.js'
 import { fileFormat, MAX_FILE_BYTES } from '../lib/format.js'
-import { listTargets, reviewProblem, reviewShortcut } from '../ui/review.js'
+import { listTargets, reviewProblem, reviewShortcut, saveAction } from '../ui/review.js'
+import { dictionary } from '../ui/i18n.js'
 
 const rule = (id, patch = {}) => ({ id: String(id), name: `规则 ${id}`, text: 'a', enabled: true, ...patch })
 const inspect = rules => reviewProblem({ kind: 'rules', rules, selected: 'unrelated' })
+
+test('仅已检查的当前对比页显示实际的保存操作，编辑、复用和失效时不提示保存', () => {
+  for (const [doc, key] of [[{ kind: 'rules' }, 'apply'], [{ file: { version: null } }, 'createFile'], [{ file: { version: 'v' } }, 'save']]) {
+    assert.equal(saveAction(doc, doc, 'diff', false), key)
+    assert.equal(saveAction(doc, { ...doc }, 'diff', false), null)
+    assert.equal(saveAction(doc, doc, 'diff', true), null)
+    for (const mode of ['edit', 'preview', 'reuse']) assert.equal(saveAction(doc, doc, mode, false), null)
+    for (const t of [dictionary.zh, dictionary.en]) { assert.ok(t[key]); assert.match(t.reviewReady, /\{action\}/) }
+  }
+  assert.equal(saveAction(null, null, 'diff', false), null)
+})
 
 test('Ctrl 和 Command + S 在首次检查和已检查后都只请求审阅，不走写入路径', () => {
   const calls = []

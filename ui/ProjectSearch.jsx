@@ -1,5 +1,5 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { createFindRunner, findPattern, findProjects, groupHits, selectedProjects, validFindQuery } from './find.js'
+import { createFindRunner, findPattern, findProjects, groupHits, scopeResult, scopeUnavailable, searchScope, validFindQuery } from './find.js'
 import style from './find.css'
 
 const batch = 40
@@ -11,8 +11,8 @@ function Scope({ t, projects, checked, change, scope, running }) {
   const visible = useMemo(() => {
     const term = filter.trim().toLowerCase().replaceAll('\\', '/')
     return [...projects.values()].filter(item => !term ||
-      `${item.title ?? ''}\n${item.path}`.toLowerCase().replaceAll('\\', '/').includes(term))
-  }, [projects, filter])
+      `${item.title ?? ''}\n${item.path || checked.get(item.workspaceId) || ''}`.toLowerCase().replaceAll('\\', '/').includes(term))
+  }, [projects, checked, filter])
   function toggle({ workspaceId, path }) {
     const next = new Map(checked)
     if (next.has(workspaceId)) next.delete(workspaceId)
@@ -28,11 +28,13 @@ function Scope({ t, projects, checked, change, scope, running }) {
     <div className="dpm-find-options" role="group" aria-label={t('findChoose')}>
       {visible.slice(0, count).map(item => {
         const selected = checked.has(item.workspaceId)
-        return <label key={item.workspaceId} title={item.path}>
-          <input type="checkbox" disabled={running || (!selected && checked.size >= 2048)}
+        const path = item.path || checked.get(item.workspaceId)
+        const unavailable = scopeUnavailable(item)
+        return <label key={item.workspaceId} title={path}>
+          <input type="checkbox" disabled={running || (!selected && (unavailable || checked.size >= 2048))}
             checked={selected} onChange={() => toggle(item)}/>
-          <span className="dpm-name">{item.title || item.path}</span>
-          <span className="dpm-project-path" dir="rtl"><bdi dir="ltr">{item.path}</bdi></span>
+          <span className="dpm-name">{item.title || path || item.workspaceId}{unavailable && ` · ${t('unavailable')}`}</span>
+          <span className="dpm-project-path" dir="rtl"><bdi dir="ltr">{path}</bdi></span>
         </label>
       })}
       {!visible.length && <p>{t('findNoOptions')}</p>}
@@ -96,7 +98,7 @@ function Results({ t, result, projects, query, caseSensitive, onHit }) {
   </>
 }
 
-export function ProjectSearch({ t, listing, call, onHit }) {
+export function ProjectSearch({ t, listing, call, onHit, onScopeChange }) {
   const runner = useMemo(createFindRunner, [])
   const scope = useRef(null)
   const [checked, setChecked] = useState(() => new Map())
@@ -104,27 +106,32 @@ export function ProjectSearch({ t, listing, call, onHit }) {
   const [caseSensitive, setCaseSensitive] = useState(false)
   const [result, setResult] = useState({})
   const projects = useMemo(() => findProjects(listing), [listing])
-  const workspaceIds = useMemo(() => selectedProjects(projects, checked), [projects, checked])
+  const { workspaceIds, status } = useMemo(() => searchScope(listing, projects, checked), [listing, projects, checked])
   const running = !!result.running
   const valid = validFindQuery(query)
-  const ready = valid && workspaceIds.length > 0 && workspaceIds.length === checked.size && !running
+  const ready = valid && workspaceIds.length > 0 && !status && !running
 
   useLayoutEffect(() => runner.cancel, [runner])
   useLayoutEffect(() => {
     // Project metadata can arrive in batches. Invalidate only when a selected
     // identity or its path changes, not when an unrelated file gets refreshed.
-    if (workspaceIds.length !== checked.size) {
-      runner.cancel()
+    if (!status) return
+    runner.cancel()
+    if (status === 'findScopeChanged') {
       setChecked(new Map(workspaceIds.map(id => [id, checked.get(id)])))
-      setResult({ error: 'findScopeChanged' })
     }
-  }, [runner, workspaceIds, checked])
+    setResult(previous => scopeResult(previous, status))
+  }, [runner, workspaceIds, checked, status])
 
   function search(event) {
     event.preventDefault()
     if (!ready) return
     scope.current.open = false
-    void runner.run(call, { workspaceIds, query, caseSensitive }, setResult)
+    const scopeKeys = workspaceIds.map(id => projects.get(id).scopeKey)
+    void runner.run(call, { workspaceIds, scopeKeys, query, caseSensitive }, next => {
+      setResult(next)
+      if (next.changedWorkspaceIds || next.unavailableWorkspaceIds) onScopeChange(projects, next)
+    })
   }
   function cancel() {
     runner.cancel(); setResult({ note: 'findStopped' })
@@ -136,7 +143,7 @@ export function ProjectSearch({ t, listing, call, onHit }) {
   }}>
     <style>{style}</style>
     <h3>{t('findTitle')}</h3>
-    {!projects.size ? <p>{t(listing.indexPending ? 'loading' : listing.registryError ? 'registryError' : 'findNoProjects')}</p> : <>
+    {!projects.size ? <p role="status">{t(status ?? result.error ?? 'findNoProjects')}</p> : <>
       <Scope {...{ t, projects, checked, scope, running }} change={next => { setChecked(next); setResult({}) }}/>
       <form role="search" aria-label={t('findTitle')} onSubmit={search}>
         <div className="dpm-search">
@@ -153,6 +160,7 @@ export function ProjectSearch({ t, listing, call, onHit }) {
         </div>
       </form>
       {(query || checked.size > 0) && <p className="dpm-find-hint">{t('findHint')}</p>}
+      {status === 'findScopeUnavailable' && <p role="alert" className="dpm-red">{t(status)}</p>}
       <Results {...{ t, result, projects, query, caseSensitive, onHit }}/>
     </>}
   </section>

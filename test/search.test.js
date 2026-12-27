@@ -20,10 +20,10 @@ function fixture(groups) {
       docs.set(id, { ...file, version: `version-${id}`, text })
       return file
     })
-    return { workspaceId, title, path, projectRoot: path, projectIssue: null, files }
+    return { workspaceId, title, path, scopeKey: i.toString(16).padStart(64, '0'), projectRoot: path, projectIssue: null, files }
   })
   const service = {
-    indexProjects: () => projects.map(({ workspaceId, title, path }) => ({ workspaceId, title, path })),
+    indexProjects: () => projects.map(({ workspaceId, title, path, scopeKey }) => ({ workspaceId, title, path, scopeKey })),
     async describeProject(workspaceId, signal) {
       probes.push({ workspaceId, signal })
       return projects.find(item => item.workspaceId === workspaceId)
@@ -33,7 +33,7 @@ function fixture(groups) {
       return docs.get(id)
     },
   }
-  const args = { workspaceIds: projects.map(item => item.workspaceId), query: 'x' }
+  const args = { workspaceIds: projects.map(item => item.workspaceId), scopeKeys: projects.map(item => item.scopeKey), query: 'x' }
   const lifetime = new AbortController()
   const api = searchEndpoints(service, lifetime.signal)
   return { ...api, args, lifetime, service, projects, docs, probes, reads }
@@ -76,6 +76,22 @@ test('严格限定登记项目和字面查询；不接受路径、会话、伪�
   assert.equal(ctx.probes.length + ctx.reads.length, 0)
 })
 
+test('检索必须逐项绑定勾选时的项目主目录，拒绝丢失、错序、重复或过期的范围标识', async () => {
+  const ctx = fixture([['x'], ['x']])
+  const { args, searchStart, projects } = ctx
+  for (const scopeKeys of [[], ['any/path'], [args.scopeKeys[0]], [1, 2], Array(2049).fill(args.scopeKeys[0])]) {
+    await assert.rejects(searchStart({ ...args, scopeKeys }), invalid)
+  }
+  for (const scopeKeys of [undefined, [...args.scopeKeys].reverse(), Array(2).fill(args.scopeKeys[0])]) {
+    await assert.rejects(searchStart({ ...args, scopeKeys }), { code: 'INVALID_FILE' })
+  }
+  projects[1].scopeKey = 'f'.repeat(64)
+  await assert.rejects(searchStart(args), { code: 'INVALID_FILE' })
+  projects.pop()
+  await assert.rejects(searchStart(args), { code: 'INVALID_FILE' })
+  assert.equal(ctx.probes.length + ctx.reads.length, 0)
+})
+
 test('转义正则元字符，保留空格，按原始 UTF-16 列号定位，大小写可选且每行只命中一次', async () => {
   const query = ' Ab.*[](?)+^${}|\\ '
   const ctx = fixture([[`秘密\nİ🧭${query}${query}\n\n${query.toLowerCase()}\n${query.trim()}\n不返回全文`]])
@@ -114,7 +130,8 @@ test('分批按登记选择顺序增量返回，共享上级文件只读一次�
     active--
     return read(...args)
   }
-  const pages = await collect(ctx, { ...ctx.args, workspaceIds: ['w0', ...ctx.args.workspaceIds] })
+  const pages = await collect(ctx, { ...ctx.args, workspaceIds: ['w0', ...ctx.args.workspaceIds],
+    scopeKeys: [ctx.args.scopeKeys[0], ...ctx.args.scopeKeys] })
   assert.equal(peak, 4)
   assert.deepEqual(pages.map(p => p.hits.map(h => h.id)), [['0-0', '0-1', '0-2', '0-3'], ['0-4', '1-1'], ['4-0']])
   assert.deepEqual(pages.map(p => p.stats.projects), [4, 4, 5])
@@ -130,7 +147,44 @@ test('分批按登记选择顺序增量返回，共享上级文件只读一次�
   }
 })
 
-test('项目被迁移、探测失败、文件无权读取或过期时仅报告安全原因，跳过待创建文件', async () => {
+test('探测中迁移和失联分开返回，仅提供受影响的登记 ID，整页不读正文', async () => {
+  const ctx = fixture([['x'], ['x'], ['x']])
+  ctx.service.describeProject = id => id === 'w0' ? { ...ctx.projects[0], path: '/moved' }
+    : id === 'w1' ? { ...ctx.projects[1], scopeUnavailable: true } : ctx.projects[2]
+  const token = await ctx.searchStart(ctx.args)
+  await assert.rejects(ctx.searchNext(token), { code: 'INVALID_FILE',
+    details: { changedWorkspaceIds: ['w0'], unavailableWorkspaceIds: ['w1'] } })
+  await assert.rejects(ctx.searchNext(token), cancelled)
+  assert.equal(ctx.reads.length, 0)
+})
+
+test('翻页前和最后一批读取后均复核已读目录，失效时不返回旧命中或保留令牌', async () => {
+  for (const when of ['before', 'after']) for (const reason of ['removed', 'moved', 'offline']) {
+    const ctx = fixture([['x'], Array(5).fill('x')])
+    const token = await ctx.searchStart(ctx.args)
+    assert.equal((await ctx.searchNext(token)).hits.length, 4)
+    function change() {
+      if (reason === 'removed') ctx.projects.shift()
+      else ctx.projects[0].path = reason === 'offline' ? '' : '/moved'
+    }
+    if (when === 'before') change()
+    else {
+      const read = ctx.service.read
+      ctx.service.read = async (...args) => {
+        const file = await read(...args)
+        if (file.id === '1-4') change()
+        return file
+      }
+    }
+    await assert.rejects(ctx.searchNext(token), reason === 'offline'
+      ? { code: 'SEARCH_UNAVAILABLE', details: { changedWorkspaceIds: [], unavailableWorkspaceIds: ['w0'] } }
+      : { code: 'INVALID_FILE', details: { changedWorkspaceIds: ['w0'] } })
+    assert.equal(ctx.reads.length, when === 'before' ? 4 : 6)
+    await assert.rejects(ctx.searchNext(token), cancelled)
+  }
+})
+
+test('项目探测失败、文件无权读取或过期时仅报告安全原因，跳过待创建文件', async () => {
   const ctx = fixture([['x'], ['x'], ['x'], [
     { status: 'missing' }, { status: 'unavailable', reason: 'UNSAFE_PATH' }, { scope: 'global', text: 'x' },
     'x', 'x', 'x', 'x', 'x', 'x',
@@ -138,7 +192,7 @@ test('项目被迁移、探测失败、文件无权读取或过期时仅报告�
   const describe = ctx.service.describeProject
   ctx.service.describeProject = async (...args) => {
     if (args[0] === 'w0') throw Object.assign(new Error('secret'), { code: 'secret' })
-    if (args[0] === 'w1') return { ...ctx.projects[1], path: '/moved' }
+    if (args[0] === 'w1') throw Object.assign(new Error('secret'), { code: 'INVALID_FILE' })
     if (args[0] === 'w2') return { ...ctx.projects[2], projectIssue: 'unavailable' }
     return describe(...args)
   }

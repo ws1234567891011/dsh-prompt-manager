@@ -1,6 +1,12 @@
 import { ruleViolation } from '../lib/shared.js'
 import { fileInsights } from './insights.js'
 
+// The button and the review hint must agree, even when a project goes offline.
+export function saveAction(doc, checked, mode, blocked) {
+  if (!doc || checked !== doc || mode !== 'diff' || blocked) return null
+  return doc.kind === 'rules' ? 'apply' : doc.file.version === null ? 'createFile' : 'save'
+}
+
 export function reviewProblem(doc) {
   if (doc.kind === 'rules') {
     const issue = ruleViolation(doc.rules)

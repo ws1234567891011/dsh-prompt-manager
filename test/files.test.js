@@ -281,6 +281,120 @@ async function projectsFixture(t) {
   return { ...local, inactive, registry }
 }
 
+async function environmentFixture(t) {
+  const local = await projectsFixture(t)
+  const { ctx, registry } = local, paths = new Map()
+  for (const [id, row] of registry) {
+    paths.set('env-' + id, row.path)
+    registry.set(id, { id, title: row.title, defaultEnvironmentId: 'env-' + id })
+  }
+  ctx.workspaceRegistry.environments = { mainDirectory(id) {
+    if (!paths.has(id)) throw Error('private registry details')
+    return paths.get(id)
+  } }
+  ctx.workspaceRegistry.resolveBySession = id => registry.get(id)
+  return { ...local, paths }
+}
+
+test('DSH 0.4 从默认环境读取主目录，索引、批量、读写和检索使用同一登记身份', async t => {
+  const { service, state, cwd, inactive, paths, registry, ctx } = await environmentFixture(t)
+  paths.set('env-root', cwd)
+  registry.get('root').title = '同名'
+  const api = createManager({ global: { get: () => ({ revision: 0, rules: [] }) } }, service).owner
+  assert.equal((await service.list('s')).currentWorkspaceId, 's')
+  const { workspaces: index } = await api.projectIndex({})
+  assert.deepEqual(index.map(row => row.path), [...paths.values()])
+  assert.equal(state.guards.length, 0)
+  const { workspaces: [quiet, a, b] } = await api.projectBatch({ workspaceIds: ['quiet', 's', 'root'] })
+  assert.equal(quiet.projectRoot, inactive)
+  assert.equal(a.files[0].path, b.files[0].path)
+  assert.notEqual(a.files[0].id, b.files[0].id)
+  assert.equal((await service.listProjects(null))[0].path, inactive)
+  const target = { workspaceId: 'quiet', id: quiet.files[0].id }
+  const edit = { ...target, version: null, text: '已授权' }
+  assert.equal((await api.previewProjectFile(edit)).change, 'create')
+  const saved = await api.saveProjectFile({ ...edit, policySessionId: 's' })
+  assert.equal(saved.path, join(inactive, 'AGENTS.md'))
+  assert.deepEqual(await api.readProjectFile(target), saved)
+  ctx.fs.readBytes = (target, signal, budget) => {
+    assert.equal(budget, saved.size)
+    assert.equal(target.displayPath, saved.path)
+    return readFile(target.displayPath, { signal })
+  }
+  const page = await api.searchNext(await api.searchStart({ workspaceIds: ['quiet'], scopeKeys: [index[0].scopeKey], query: '授权' }))
+  assert.deepEqual(page.hits.map(hit => hit.path), [saved.path])
+  assert.equal(state.guards.length, 1)
+})
+
+test('初次索引后，重试和检索只查询给定登记 ID，既不遍历也不复用过时的主目录', async t => {
+  const { service, ctx, paths, repo } = await environmentFixture(t)
+  const api = createManager({ global: { get: () => ({ revision: 0, rules: [] }) } }, service).owner
+  const { workspaces: [first] } = await api.projectIndex({})
+  const registry = ctx.workspaceRegistry, get = registry.get
+  const requested = []
+  registry.list = () => assert.fail('full registry scan')
+  registry.get = id => { requested.push(id); return get(id) }
+  const workspaceIds = ['quiet', 'quiet']
+  const { workspaces } = await api.projectBatch({ workspaceIds })
+  assert.equal(workspaces.length, 1)
+  assert.equal(workspaces[0].scopeKey, first.scopeKey)
+  assert.deepEqual(requested.splice(0), Array(4).fill('quiet'))
+  const args = { workspaceIds, scopeKeys: [first.scopeKey, first.scopeKey], query: 'x' }
+  await api.searchCancel(await api.searchStart(args))
+  assert.deepEqual(requested.splice(0), ['quiet'])
+  paths.set('env-quiet', repo)
+  await assert.rejects(api.searchStart(args), { code: 'INVALID_FILE' })
+  assert.deepEqual(requested, ['quiet'])
+})
+
+test('环境不可用不能退回遗留路径；异常仅影响自身，修复后重新探测', async t => {
+  const { service, registry, paths, inactive, state, ctx } = await environmentFixture(t)
+  const old = (await service.describeProject('quiet')).files[0]
+  registry.get('quiet').path = inactive
+  const environments = ctx.workspaceRegistry.environments
+  for (const invalid of [null, '', 'relative', undefined, { path: inactive }]) {
+    if (invalid === undefined) paths.delete('env-quiet')
+    else paths.set('env-quiet', invalid)
+    assert.equal(service.indexProjects()[0].path, '')
+    const rows = await service.listProjects(null)
+    assert.equal(rows[0].projectIssue, 'unavailable')
+    assert.deepEqual(rows[0].files, [])
+    assert.equal(rows[2].projectIssue, null)
+    await assert.rejects(service.save('s', old.id, null, 'x', 'quiet'), { code: 'INVALID_FILE' })
+  }
+  ctx.workspaceRegistry.environments = undefined
+  assert.equal(service.indexProjects()[0].path, '')
+  ctx.workspaceRegistry.environments = environments
+  paths.set('env-quiet', inactive)
+  assert.equal((await service.describeProject('quiet')).files[0].id, old.id)
+  assert.equal(state.guards.length, 0)
+})
+
+test('主目录在检索前或读写中变化时拒绝旧选择，不读取新目录或写入旧目录', async t => {
+  const { service, paths, repo, ctx, state, inactive } = await environmentFixture(t)
+  const api = searchEndpoints(service)
+  const initial = service.indexProjects()[0]
+  assert.match(initial.scopeKey, /^[a-f0-9]{64}$/)
+  const file = (await service.describeProject('quiet')).files[0]
+  await writeFile(file.path, 'before')
+  const { version } = await service.read(null, file.id, 'quiet')
+  const args = { workspaceIds: ['quiet'], query: 'before', scopeKeys: [initial.scopeKey] }
+  const started = await api.searchStart(args)
+  paths.set('env-quiet', repo)
+  await assert.rejects(api.searchStart(args), { code: 'INVALID_FILE' })
+  await assert.rejects(api.searchStart({ ...args, scopeKeys: undefined }), { code: 'INVALID_FILE' })
+  await assert.rejects(api.searchNext(started), { code: 'INVALID_FILE', details: { changedWorkspaceIds: ['quiet'] } })
+  await assert.rejects(api.searchNext(started), { code: 'CANCELLED' })
+  await assert.rejects(service.read(null, file.id, 'quiet'), { code: 'INVALID_FILE' })
+  paths.set('env-quiet', inactive)
+  const read = ctx.fs.readBytes
+  ctx.fs.readBytes = async (...params) => { const bytes = await read(...params); paths.set('env-quiet', repo); return bytes }
+  await assert.rejects(service.save('s', file.id, version, 'after', 'quiet'), { code: 'INVALID_FILE' })
+  assert.equal(state.guards.length, 0)
+  assert.equal(await readFile(file.path, 'utf8'), 'before')
+  assert.equal(await metadata(join(repo, 'AGENTS.md')), undefined)
+})
+
 test('所有登记工作区按顺序列出，仅探测元数据，包含同名、无会话和失效项', async t => {
   const { service, ctx, registry, state, repo, cwd, homes, inactive } = await projectsFixture(t)
   state.remote = { id: 'remote', cwd }
@@ -531,7 +645,10 @@ test('26–30 检索使用已登记项目的真实候选、保留原始字节预
     assert.equal(signal.aborted, false); return readFile(path)
   }
   const api = searchEndpoints(service)
-  const page = await api.searchNext(await api.searchStart({ workspaceIds: ['root', 's'], query: 'test' }))
+  const workspaceIds = ['root', 's']
+  const index = service.indexProjects()
+  const scopeKeys = workspaceIds.map(id => index.find(row => row.workspaceId === id).scopeKey)
+  const page = await api.searchNext(await api.searchStart({ workspaceIds, scopeKeys, query: 'test' }))
   assert.equal(page.done, true); assert.equal(page.hits.length, 1); assert.equal(page.stats.duplicates, 1)
   const hit = page.hits[0]
   assert.equal(hit.line, 2); assert.equal(hit.column, 3); assert.equal(hit.workspaceId, 'root')

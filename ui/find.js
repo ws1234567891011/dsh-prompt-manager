@@ -8,7 +8,8 @@ export const findLabels = {
   findNoOptions: ['没有匹配的项目。', 'No matching projects.'],
   findMore: ['显示更多项目（剩余 {count}）', 'Show more projects ({count} left)'],
   findMax: ['一次最多勾选 2048 个项目。', 'Select up to 2,048 projects per search.'],
-  findScopeChanged: ['已选项目已移除或移动，请重新核对范围。', 'A selected project moved or was removed. Check the scope again.'],
+  findScopeChanged: ['已选项目已移除或移动。请点击面板内的「刷新」，核对目录后重新勾选。', 'A selected project moved or was removed. Use Refresh in this panel, check the paths and select again.'],
+  findScopeUnavailable: ['暂时无法核对部分项目的目录，已保留这些项目的勾选。请重试、刷新或取消勾选不可用的项目。', 'Some folders could not be verified. Those projects remain selected. Retry, refresh or deselect unavailable projects.'],
   findQuery: ['搜索已保存的指令文件', 'Search saved instruction files'],
   findInvalid: ['请输入非空的单行文本，最多 256 个字符。', 'Enter nonblank, single-line text (up to 256 characters).'],
   findCase: ['区分大小写', 'Match case'], findStart: ['搜索', 'Search'],
@@ -37,22 +38,25 @@ export function findPattern(query, caseSensitive) {
   return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu')
 }
 
-export function locateHit(hit, text, query, caseSensitive = false) {
+export function locateHit(hit, text, query, caseSensitive = false, trustCoordinates = true) {
   if (!validFindQuery(query) || typeof text !== 'string' || !Number.isSafeInteger(hit?.line) || hit.line < 1 ||
       !Number.isSafeInteger(hit.column) || hit.column < 1) return null
   const pattern = findPattern(query, caseSensitive)
-  let rowStart = 0
-  for (let line = 1; line < hit.line; line++) {
-    rowStart = text.indexOf('\n', rowStart) + 1
-    if (!rowStart) break
-  }
-  if (rowStart || hit.line === 1) {
-    const start = rowStart + hit.column - 1
-    const newline = text.indexOf('\n', rowStart)
-    if (start < (newline === -1 ? text.length : newline)) {
-      pattern.lastIndex = start
-      const match = pattern.exec(text)
-      if (match?.index === start) return { start, end: start + match[0].length }
+  // Another occurrence may have moved into exactly the original position.
+  if (trustCoordinates) {
+    let rowStart = 0
+    for (let line = 1; line < hit.line; line++) {
+      rowStart = text.indexOf('\n', rowStart) + 1
+      if (!rowStart) break
+    }
+    if (rowStart || hit.line === 1) {
+      const start = rowStart + hit.column - 1
+      const newline = text.indexOf('\n', rowStart)
+      if (start < (newline === -1 ? text.length : newline)) {
+        pattern.lastIndex = start
+        const match = pattern.exec(text)
+        if (match?.index === start) return { start, end: start + match[0].length }
+      }
     }
   }
   // If the coordinates went stale, even two overlapping occurrences are ambiguous.
@@ -69,13 +73,36 @@ export function findProjects(listing) {
   const projects = new Map()
   if (!listing?.registryError) for (const item of listing?.workspaces ?? []) {
     const id = item.workspaceId
-    if (typeof id === 'string' && id && id.length <= 512 && item.path && !projects.has(id)) projects.set(id, item)
+    if (typeof id === 'string' && id && id.length <= 512 && !item.scopeChanged && !projects.has(id)) projects.set(id, item)
   }
   return projects
 }
 
-export function selectedProjects(projects, checked) {
-  return [...checked].filter(([id, path]) => projects.has(id) && projects.get(id).path === path).map(([id]) => id)
+export const scopeUnavailable = item => !item.path || !!item.scopeUnavailable
+
+export function selectedProjects(projects, checked, retainUnavailable = false) {
+  return [...checked].filter(([id, path]) => {
+    const item = projects.get(id)
+    return item && (!item.path || item.path === path) && (retainUnavailable || !scopeUnavailable(item))
+  }).map(([id]) => id)
+}
+
+// An empty intermediate index isn't evidence that projects were removed.
+// Keep the selection, but don't allow a new query until the index is authoritative.
+export function searchScope(listing, projects, checked) {
+  if (listing.indexPending) return { workspaceIds: [], status: 'loading' }
+  if (listing.registryError) return { workspaceIds: [], status: 'registryError' }
+  const workspaceIds = selectedProjects(projects, checked, true)
+  if (workspaceIds.length !== checked.size) return { workspaceIds, status: 'findScopeChanged' }
+  if (workspaceIds.some(id => scopeUnavailable(projects.get(id)))) return { workspaceIds: [], status: 'findScopeUnavailable' }
+  return { workspaceIds, status: null }
+}
+
+// After dropping a moved project, a remaining offline selection may still block
+// the search. Keep the first warning visible alongside the second, never old hits.
+export function scopeResult(previous, status) {
+  return status === 'findScopeChanged' || (status === 'findScopeUnavailable' && previous.error === 'findScopeChanged')
+    ? { error: 'findScopeChanged' } : {}
 }
 
 export function groupHits(hits) {
@@ -131,7 +158,20 @@ export function createFindRunner() {
     } catch (error) {
       if (active !== job) return
       cancel()
-      publish({ error: error?.code === 'CANCELLED' ? 'findExpired' : error?.code === 'ACCESS_DENIED' ? 'ACCESS_DENIED' : 'findFailed' })
+      if (error?.code === 'INVALID_FILE' || error?.code === 'SEARCH_UNAVAILABLE') {
+        const moved = error.code === 'INVALID_FILE'
+        const result = { error: moved ? 'findScopeChanged' : 'findScopeUnavailable' }
+        for (const key of moved ? ['changedWorkspaceIds', 'unavailableWorkspaceIds'] : ['unavailableWorkspaceIds']) {
+          if (!Array.isArray(error.details?.[key])) continue
+          const ids = new Set(error.details[key])
+          const affected = input.workspaceIds.filter(id => ids.has(id))
+          if (affected.length) result[key] = affected
+        }
+        publish(result)
+      } else {
+        publish({ error: error?.code === 'CANCELLED' ? 'findExpired'
+          : error?.code === 'ACCESS_DENIED' ? 'ACCESS_DENIED' : 'findFailed' })
+      }
     }
   }
   return { run, cancel }

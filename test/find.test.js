@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { searchEndpoints } from '../lib/search.js'
-import { createFindRunner, findLabels, findProjects, groupHits, locateHit, selectedProjects, validFindQuery } from '../ui/find.js'
+import { createFindRunner, findLabels, findProjects, groupHits, locateHit, searchScope, selectedProjects, validFindQuery } from '../ui/find.js'
 
 test('仅限登记项目，初始不勾选；保留选择顺序，移除或迁移后不再沿用旧勾选', () => {
   const a = { workspaceId: 'a', path: '/one', title: '同名' }
@@ -14,6 +14,20 @@ test('仅限登记项目，初始不勾选；保留选择顺序，移除或迁�
   assert.deepEqual(selectedProjects(projects, checked), ['b', 'a'])
   assert.deepEqual(selectedProjects(findProjects({ workspaces: [{ ...b, files: [] }, { ...a, path: '/moved' }] }), checked), ['b'])
   assert.deepEqual(selectedProjects(findProjects({ ...listing, registryError: true }), checked), [])
+})
+
+test('面板刷新中或目录暂不可用时不清除勾选；成功后只保留 ID 和目录均未变化的项目', () => {
+  const checked = new Map([['b', '/two'], ['a', '/one']])
+  const a = { workspaceId: 'a', path: '/one' }, b = { workspaceId: 'b', path: '/two' }
+  const scope = listing => searchScope(listing, findProjects(listing), checked)
+  assert.deepEqual(scope({ indexPending: true, workspaces: [] }), { workspaceIds: [], status: 'loading' })
+  assert.deepEqual(scope({ registryError: true, workspaces: [a] }), { workspaceIds: [], status: 'registryError' })
+  assert.deepEqual(scope({ workspaces: [a, { ...b, pending: true }] }), { workspaceIds: ['b', 'a'], status: null })
+  for (const workspaces of [[a], [a, { ...b, path: '/moved' }], [a, { ...b, workspaceId: 'new' }]]) {
+    assert.deepEqual(scope({ workspaces }), { workspaceIds: ['a'], status: 'findScopeChanged' })
+  }
+  assert.deepEqual(scope({ workspaces: [] }), { workspaceIds: [], status: 'findScopeChanged' })
+  assert.equal(checked.size, 2)
 })
 
 test('按工作区、文件、行去重，不混淆同名项目与区分大小写的路径', () => {
@@ -51,6 +65,17 @@ test('仅在失效后有唯一匹配时重定位，禁止猜测、跨行错位�
   assert.equal(locateHit({ line: 1, column: 0 }, 'x', 'x'), null)
 })
 
+test('版本或草稿已变时，同一坐标的重复命中也不可信；只有唯一匹配才能重新定位', () => {
+  const hit = { line: 1, column: 1, version: 'v1' }
+  const text = 'TODO new\nTODO old'
+  assert.deepEqual(locateHit(hit, text, 'TODO', false, true), { start: 0, end: 4 })
+  assert.equal(locateHit(hit, text, 'TODO', false, false), null)
+  assert.equal(locateHit(hit, 'todo new\nTODO old', 'TODO', false, false), null)
+  assert.deepEqual(locateHit(hit, 'todo new\nTODO old', 'TODO', true, false), { start: 9, end: 13 })
+  assert.equal(locateHit(hit, '🧭🧭🧭', '🧭🧭', true, false), null)
+  assert.deepEqual(locateHit(hit, '🧭\nTODO old', 'TODO', false, false), { start: 3, end: 7 })
+})
+
 test('查询验证与检索限制一致；双语标签占位符一致', () => {
   for (const query of [null, '', '   ', 'a\nb', 'a\r', 'a\0b', '\ud800', '\udfff', 'x'.repeat(257)]) {
     assert.equal(validFindQuery(query), false)
@@ -63,14 +88,14 @@ test('查询验证与检索限制一致；双语标签占位符一致', () => {
   }
 })
 
-const request = { workspaceIds: ['w'], query: 'Test', caseSensitive: false }
+const request = { workspaceIds: ['w'], scopeKeys: ['a'.repeat(64)], query: 'Test', caseSensitive: false }
 
 test('与主机按页同步：保留命中原对象、跳过原因、限制和累计统计，正常完成不重复取消', async () => {
   const files = Array.from({ length: 5 }, (_, i) => ({ id: String(i), workspaceId: 'w', path: `/p/${i}/AGENTS.md`,
     scope: 'project', name: 'AGENTS.md', size: 4, status: i === 1 ? 'unavailable' : 'exists', reason: 'ACCESS_DENIED' }))
   const text = 'test\n'.repeat(205)
   files[4].size = text.length
-  const group = { workspaceId: 'w', path: '/p', files }
+  const group = { workspaceId: 'w', path: '/p', scopeKey: request.scopeKeys[0], files }
   const api = searchEndpoints({
     indexProjects: () => [group], describeProject: () => group,
     read: (_, id) => ({ ...files[id], text: id === '4' ? text : 'TEST', version: 'v' }),
@@ -129,8 +154,21 @@ test('翻页期间重新搜索：立即释放旧令牌，忽略迟到的结果�
   }
 })
 
+test('混合错误移除已显示的结果，仅保留此次选中的失效、失联项目 ID', async () => {
+  const states = []
+  let first = true
+  await createFindRunner().run(name => {
+    if (name === 'searchStart') return { token: 'id' }
+    if (name === 'searchCancel') return
+    if (first) { first = false; return { done: false, stats: {}, hits: ['old'], skipped: [] } }
+    throw { code: 'INVALID_FILE', details: { changedWorkspaceIds: ['outside', 'b', 'b'], unavailableWorkspaceIds: ['a', 'outside'] } }
+  }, { ...request, workspaceIds: ['a', 'b', 'c'] }, value => states.push(value))
+  assert.deepEqual(states[1].hits, ['old'])
+  assert.deepEqual(states.at(-1), { error: 'findScopeChanged', changedWorkspaceIds: ['b'], unavailableWorkspaceIds: ['a'] })
+})
+
 test('翻页失败、过期与权限拒绝：清理令牌并给出安全的界面提示', async () => {
-  for (const [code, label] of [['CANCELLED', 'findExpired'], ['ACCESS_DENIED', 'ACCESS_DENIED'], ['other', 'findFailed']]) {
+  for (const [code, label] of [['CANCELLED', 'findExpired'], ['INVALID_FILE', 'findScopeChanged'], ['ACCESS_DENIED', 'ACCESS_DENIED'], ['other', 'findFailed']]) {
     const states = [], calls = []
     await createFindRunner().run(name => {
       calls.push(name)

@@ -1,8 +1,19 @@
 import { diffArrays } from 'diff'
-import { againstLatest } from './model.js'
+import { againstLatest, changed } from './model.js'
 
 export const mergeLabels = {
-  mergePaused: ['已恢复上次的对比快照和手动编辑。生成草稿后仍需检查当前版本。', 'Restored the comparison snapshot and manual edits. Review the current version again before saving.'],
+  mergePaused: ['已恢复上次对比时的版本和选择。生成草稿后仍需重新检查。', 'Restored the versions and choices from your last comparison. Review the resulting draft again before saving.'],
+  mergeSnapshot: ['对比时的版本', 'Compared version'],
+  mergeAdvanced: ['对比后又有修改。可将改动生成草稿再与新版对比，或取消合并后重新对比。', 'The saved version changed again. Create a draft with your changes and compare again, or cancel this merge and start a fresh comparison.'],
+  mergeResume: ['继续处理规则合并', 'Resume rule merge'],
+  mergeInProgress: ['合并中', 'Merging'],
+  mergeHit: ['已恢复此文件的合并。完成或取消合并后，再点搜索结果定位。', 'File merge restored. Finish or cancel the merge, then select the search result again to jump to it.'],
+  mergeAdopt: ['采用对比版本', 'Use compared version'],
+  mergeSame: ['合并结果与对比版本一致，无需写入。采用后将放弃原草稿和合并选择。', 'The result matches the compared version. No write is needed. Using it discards the original draft and merge choices.'],
+  mergeAdoptQuestion: ['确认采用对比版本？重新核对版本成功后，将放弃原草稿、合并选择和暂存的手动编辑。', 'Use the compared version? Once verified, the original draft, choices and manual edits will be discarded.'],
+  mergeAdopted: ['已重新核对并采用对比版本，无需保存。', 'Compared version verified and loaded. No save needed.'],
+  mergeLocked: ['请先完成或取消合并，再新增、复制或批量修改规则。', 'Finish or cancel the merge before adding, duplicating or bulk editing rules.'],
+  mergeReload: ['重新读取成功后，将放弃这份草稿和本次合并选择。继续？', 'Discard this draft and its merge choices after successfully reloading the saved version?'],
   mergeCancelQuestion: ['放弃本次合并选择和手动编辑？原草稿会保留。', 'Discard merge choices and manual edits? The original draft will be kept.'],
   mergeDrop: ['放弃合并', 'Discard merge'],
   mergeBase: ['原始版本', 'Original'], mergeDraft: ['我的草稿', 'My draft'],
@@ -17,6 +28,14 @@ export const mergeLabels = {
   mergeManualNote: ['请编辑下方内容，注意保留需要的换行；如无需改动，请直接选择版本。', 'Edit the text below, including line breaks. To keep a version unchanged, choose it above.'],
   mergeCreated: ['文件已在别处创建，请核对全文。', 'This file was created elsewhere. Review the entire text.'],
   mergeDeleted: ['文件已在别处删除。保留内容后保存将重新创建文件。', 'This file was deleted elsewhere. Saving retained content will recreate it.'],
+}
+
+// A result identical to storage retires a draft (including hidden manual edits).
+// The label and the confirmation must always agree on that consequence.
+export function mergeDecision(merged) {
+  if (!merged) return null
+  return changed(merged) ? { label: 'mergeAccept', hint: 'mergeHint' }
+    : { label: 'mergeAdopt', hint: 'mergeSame', question: 'mergeAdoptQuestion' }
 }
 
 const fields = ['name', 'text', 'enabled']
@@ -144,7 +163,7 @@ function mergeFile(doc, latest, ask) {
 
 // A timed diff may fall back to a single hunk. Keep its original alignment on resume.
 export function restoreMerge(doc, latest, saved) {
-  if (!saved) return planMerge(doc, latest)
+  if (!saved || doc.kind === 'rules') return planMerge(doc, latest)
   return { ...saved.plan, resolve(choices) {
     const merged = saved.plan.resolve(choices)
     return merged && { ...merged, sessionId: doc.sessionId, file: latest }

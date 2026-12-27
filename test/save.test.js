@@ -157,3 +157,43 @@ test('规则回执核对版本和全组内容，保留存储拒绝和并发冲�
   const value = { revision: 13, rules: [] }
   assert.deepEqual(await commitDraft(rules, 's', async name => name === 'list' ? { ...value, suggestion: {}, files: [] } : original), { verified: true, value })
 })
+
+test('断连后仅重读一次：三种文件入口、BOM、换行与规则回执的 148 种情况', async () => {
+  const totals = {}
+  async function verify(doc, fresh, expected, names) {
+    const calls = []
+    const attempt = commitDraft(doc, 's', async name => {
+      calls.push(name)
+      if (calls.length === 1) throw Error('connection lost')
+      return fresh
+    })
+    if (expected === 'verified') assert.deepEqual(await attempt, { verified: true, value: fresh })
+    else await assert.rejects(attempt, { code: expected })
+    assert.deepEqual(calls, names)
+    totals[expected] = (totals[expected] ?? 0) + 1
+  }
+  const text = '新内容🌳\n第二行\n'
+  for (const target of [{ scope: 'global' }, { scope: 'project' }, { scope: 'project', workspaceId: 'w' }]) {
+    const names = target.workspaceId ? ['saveProjectFile', 'readProjectFile'] : ['saveFile', 'readFile']
+    for (const bom of ['', '\uFEFF']) for (const eol of ['\n', '\r', '\r\n']) {
+      const raw = bom + text.replaceAll('\n', eol)
+      const file = { ...target, path: '/p/AGENTS.md', id: 'original', status: 'exists', version: 'v1',
+        text: 'base\n', format: fileFormat(bom + 'base' + eol) }
+      const doc = { ...fileDoc(file, 's'), text }
+      const good = { ...file, text, size: Buffer.byteLength(raw), format: fileFormat(raw), version: 'v2' }
+      await verify(doc, good, 'verified', names)
+      for (const patch of [{ text: '外部修改' }, { format: { ...good.format, bom: !bom } },
+        { format: fileFormat(bom + text.replaceAll('\n', eol === '\n' ? '\r\n' : '\n')) }, { size: good.size + 1 }]) {
+        await verify(doc, { ...good, ...patch }, 'STALE_VERSION', names)
+      }
+      for (const patch of [{ id: 'other' }, { version: 'v1' }, { workspaceId: 'other' }]) {
+        await verify(doc, { ...good, ...patch }, 'UNKNOWN_SAVE', names)
+      }
+    }
+  }
+  const doc = { ...rulesDoc(original), rules: [] }, names = ['saveRules', 'list']
+  await verify(doc, { revision: 13, rules: [] }, 'verified', names)
+  await verify(doc, original, 'UNKNOWN_SAVE', names)
+  for (const revision of [13, 14]) await verify(doc, { ...original, revision }, 'STALE_RULES', names)
+  assert.deepEqual(totals, { verified: 19, STALE_VERSION: 72, UNKNOWN_SAVE: 55, STALE_RULES: 2 })
+})

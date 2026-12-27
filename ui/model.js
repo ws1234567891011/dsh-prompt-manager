@@ -12,9 +12,19 @@ export function mainSession(state) {
 export const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path
 export const leaf = path => path.split(/[\\/]/).filter(Boolean).at(-1) || path
 
+export function currentProject(workspaces, cwd, currentWorkspaceId) {
+  if (!cwd || currentWorkspaceId === null) return
+  const key = pathKey(cwd)
+  const matches = item => !item.scopeChanged && !item.scopeUnavailable && pathKey(item.path) === key
+  if (currentWorkspaceId !== undefined) return workspaces.find(item => item.workspaceId === currentWorkspaceId && matches(item))
+  // Only legacy hosts can infer membership from a unique directory match.
+  const candidates = workspaces.filter(matches)
+  return candidates.length === 1 ? candidates[0] : undefined
+}
+
 // Pin the current directory without listing it twice. An unregistered worktree is session-bound.
-export function projectGroups({ workspaces = [], cwd, projectRoot, files }) {
-  const current = cwd && workspaces.find(item => pathKey(item.path) === pathKey(cwd))
+export function projectGroups({ workspaces = [], cwd, currentWorkspaceId, projectRoot, files }) {
+  const current = currentProject(workspaces, cwd, currentWorkspaceId)
   const groups = workspaces.map(item => ({ ...item, key: `workspace:${item.workspaceId}`, current: item === current }))
   if (current) {
     const first = groups.find(group => group.current)
@@ -66,6 +76,7 @@ export function targetIssue(doc, listing, sessionId) {
   if (file?.scope !== 'project') return null
   if (!file.workspaceId) return sessionId !== doc.sessionId ? 'sessionChanged' : null
   const group = listing?.workspaces.find(item => item.workspaceId === file.workspaceId)
+  if (group?.scopeChanged) return 'workspaceChanged'
   if (group?.pending || (!group && listing?.indexPending)) return 'loading'
   return group?.files.some(item => item.id === file.id && item.status !== 'unavailable') ? null : 'workspaceChanged'
 }

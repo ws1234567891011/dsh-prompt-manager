@@ -1,13 +1,14 @@
-import { filterProjects, pathKey, projectGroups } from './model.js'
+import { currentProject, filterProjects, pathKey, projectGroups } from './model.js'
 
 // No project probe is needed to render the local session. Keep the saved draft and current project first.
-export function projectBatches(index, cwd, active) {
-  const priority = item => item.workspaceId === active || (cwd && pathKey(cwd) === pathKey(item.path)) ? 0 : 1
-  const ordered = index.slice().sort((a, b) => priority(a) - priority(b))
+export function projectBatches(index, cwd, active, currentWorkspaceId) {
+  const current = currentProject(index, cwd, currentWorkspaceId)?.workspaceId
+  const priority = id => id === active || id === current ? 0 : 1
+  const ordered = [...new Set(index.map(item => item.workspaceId))].sort((a, b) => priority(a) - priority(b))
   const batches = []
   for (let i = 0; i < ordered.length;) {
     const batch = ordered.slice(i, i + (i ? 16 : 4))
-    batches.push(batch.map(item => item.workspaceId)); i += batch.length
+    batches.push(batch); i += batch.length
   }
   return batches
 }
@@ -17,13 +18,33 @@ export async function fetchBatch(call, workspaceIds) {
   catch { return workspaceIds.map(workspaceId => ({ workspaceId, projectIssue: 'unavailable', files: [] })) }
 }
 
+// A late search error may invalidate only the entries that were actually searched.
+export function invalidateProjects(listing, searched, { changedWorkspaceIds = [], unavailableWorkspaceIds = [] }) {
+  if (!listing || listing.indexPending) return listing
+  const moved = new Set(changedWorkspaceIds), offline = new Set(unavailableWorkspaceIds)
+  const rows = []
+  for (const item of listing.workspaces) {
+    const { workspaceId } = item, old = searched.get(workspaceId)
+    if (!old || old.path !== item.path || old.scopeKey !== item.scopeKey || item.scopeChanged) continue
+    if (moved.has(workspaceId)) rows.push({ workspaceId, scopeChanged: true })
+    else if (offline.has(workspaceId)) rows.push({ workspaceId, scopeUnavailable: true })
+  }
+  return rows.length ? applyGroups(listing, rows) : listing
+}
+
 export function applyGroups(listing, rows) {
   const results = new Map(rows.map(item => [item.workspaceId, item]))
   const workspaces = listing.workspaces.map(item => {
     const row = results.get(item.workspaceId)
     if (!row) return item
-    if (row.projectIssue || item.path !== row.path) return { ...item, files: [], pending: false, projectIssue: 'unavailable' }
-    return { ...row, pending: false, files: row.files.map(file => {
+    // A removed/moved project needs a new index, not a retry under its old label.
+    const changed = item.scopeChanged || row.scopeChanged || (item.path && row.path && item.path !== row.path) ||
+      (item.scopeKey && row.scopeKey && item.scopeKey !== row.scopeKey)
+    if (changed || row.scopeUnavailable || row.projectIssue || !row.path) {
+      return { ...item, files: [], projectRoot: null, pending: false, projectIssue: 'unavailable',
+        ...(changed ? { scopeChanged: true } : row.scopeUnavailable && { scopeUnavailable: true }) }
+    }
+    return { ...row, scopeKey: row.scopeKey ?? item.scopeKey, pending: false, files: row.files.map(file => {
       const recent = listing.recent?.get(pathKey(file.path))
       return recent && file.status !== 'unavailable' ? { ...file, ...recent } : file
     }) }

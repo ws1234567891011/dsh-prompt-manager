@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { createDrafts, guardDrafts, positionKey, restoreIssue, viaEntry } from '../ui/drafts.js'
-import { payload, rulesDoc } from '../ui/model.js'
+import { canResumeEntry, createDrafts, guardDrafts, listingTarget, openEntry, positionKey, restoreIssue, viaEntry } from '../ui/drafts.js'
+import { fileDoc, payload, rulesDoc } from '../ui/model.js'
 
 const file = id => ({ kind: 'file', sessionId: 's', editing: true, text: 'draft',
   file: { path: `D:/repo/${id}`, version: '1', id, text: 'base' } })
@@ -52,4 +52,65 @@ test('14 放弃指定的本地草稿无需重读，不可读取的文件不占�
   assert.equal(shelf.forget(doc), true)
   assert.equal(shelf.last(), rule); assert.equal(shelf.get(doc), undefined)
   assert.equal(shelf.forget(doc), false)
+})
+
+test('面板刷新保留当前未修改的文件或选中规则，初次进入才恢复最近的草稿', () => {
+  const shelf = createDrafts(), a = file('a'), b = fileDoc({ ...file('b').file, status: 'exists' }, 's')
+  const data = { revision: 2, rules: [rule.rules[0], { ...rule.rules[0], id: 'b' }] }
+  shelf.track(a); shelf.track(b)
+  assert.equal(listingTarget(shelf, data), a)
+  assert.equal(listingTarget(shelf, data, b), b)
+  const current = rulesDoc({ ...data, revision: 1 }, 'b')
+  assert.deepEqual(listingTarget(shelf, data, current), rulesDoc(data, 'b'))
+  assert.deepEqual(listingTarget(shelf, data, null), rulesDoc(data))
+  shelf.track(rule); shelf.track(a)
+  assert.equal(listingTarget(shelf, data, rule), rule)
+  assert.equal(listingTarget(shelf, data, b), b)
+  assert.deepEqual([...shelf.entries.values()], [rule, a])
+})
+
+test('刷新失败后重新选择同一入口应重读；其他文件的失败不会导致当前文件切换', async () => {
+  const entry = { ...file('a').file, scope: 'project', workspaceId: 'w', status: 'exists' }
+  const doc = fileDoc(entry, 's')
+  const failure = { file: entry, code: 'IO_ERROR', refresh: true }
+  assert.equal(canResumeEntry(doc, entry, null), true)
+  assert.equal(canResumeEntry(doc, entry, failure), false)
+  assert.equal(canResumeEntry(doc, entry, { file: file('b').file }), true)
+  assert.equal(canResumeEntry(doc, { ...entry, status: 'missing' }), false)
+  assert.equal(canResumeEntry(doc, { ...entry, workspaceId: 'other' }), false)
+  assert.equal(canResumeEntry(rule, entry, failure), false)
+  const fresh = { ...entry, version: '2', text: 'new' }
+  const { next } = await openEntry(createDrafts(), entry, 's', async () => fresh)
+  assert.equal(next.text, 'new'); assert.equal(doc.text, 'base')
+})
+
+test('打开另一项目失败或收到错目标时不影响原稿和合并；重试从命中入口读取最新文本', async () => {
+  const shelf = createDrafts(), a = file('a')
+  shelf.track(a); shelf.pause(a, { ...a.file, version: '2' }, { choices: [{ text: '手动' }] })
+  const hit = { id: 'b', path: 'D:/repo/b', workspaceId: 'w', version: '1', line: 3, column: 2 }
+  const fresh = { ...hit, scope: 'project', status: 'exists', version: '2', text: 'new' }
+  for (const code of ['STALE_VERSION', 'FILE_ACCESS_DENIED', 'IO_ERROR']) {
+    await assert.rejects(openEntry(shelf, hit, 's', async () => { throw { code } }), { code })
+  }
+  for (const patch of [{ scope: 'global' }, { id: 'a' }, { workspaceId: 'other' }, { path: a.file.path }]) {
+    await assert.rejects(openEntry(shelf, hit, 's', async () => ({ ...fresh, ...patch })), { code: 'INVALID_FILE' })
+  }
+  const opened = await openEntry(shelf, hit, 's', async (op, input) => {
+    assert.equal(op, 'readProjectFile'); assert.deepEqual(input, { workspaceId: 'w', id: 'b' })
+    return fresh
+  })
+  assert.deepEqual(opened, { value: fresh, next: fileDoc(fresh, 's'), issue: null })
+  assert.equal(shelf.last(), a); assert.equal(shelf.entries.size, 1)
+  assert.equal(shelf.paused(a).state.choices[0].text, '手动')
+})
+
+test('从已验证的共用入口恢复草稿，外部变化不替换原始版本或误用旧会话', async () => {
+  const shelf = createDrafts(), doc = file('shared')
+  shelf.track(doc)
+  const alias = { ...doc.file, scope: 'project', workspaceId: 'two', id: 'new-id', status: 'exists' }
+  const { next, issue } = await openEntry(shelf, alias, 'new-session', async () => ({ ...alias, version: '2', text: 'external' }))
+  assert.equal(issue, 'STALE_VERSION'); assert.equal(next.sessionId, 'new-session')
+  assert.equal(next.file.text, 'base'); assert.equal(shelf.get(next), doc)
+  assert.deepEqual(payload(next), { workspaceId: 'two', id: 'new-id', version: '1', text: 'draft' })
+  await assert.rejects(openEntry(shelf, alias, undefined, () => assert.fail()), { code: 'SESSION_UNAVAILABLE' })
 })

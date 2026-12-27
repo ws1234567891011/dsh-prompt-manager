@@ -92,7 +92,7 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
             {group.pending ? t('loading') : group.projectIssue ? t('unavailable') : t('existingCount', { count: group.count })}</small>
           <span className="dpm-project-path" dir="rtl"><bdi dir="ltr">{group.path}</bdi></span>
         </button>
-        {group.workspaceId && !group.pending && (group.retry || group.projectIssue || group.files.some(f => f.status === 'unavailable')) &&
+        {group.scopeChanged ? <p>{t('projectMoved')}</p> : group.workspaceId && !group.pending && (group.retry || group.projectIssue || group.files.some(f => f.status === 'unavailable')) &&
           <Button onClick={() => retryProject(group.workspaceId)}>{t('retryProject')}</Button>}
         {open && <div className="dpm-project-files">
           <FileRows {...{ group, selected, selectFile, t }} files={group.files}/>
@@ -104,21 +104,22 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, editRules, drafts, resume, retryProject, call, onHit }) {
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, drafts, isMerging, resume, retryProject, call, onHit, onScopeChange }) {
   return <nav className="dpm-library" aria-label={t('title')}>
     {!!drafts.size && <section className="dpm-group">
       <h3>{t('dirty')}<span>{drafts.size} / {MAX_DRAFTS}</span></h3>
       {Array.from(drafts, ([key, draft]) => <button type="button" key={key} className="dpm-row dpm-draft-row"
         aria-pressed={key === draftKey(doc)} title={draft.file?.path ?? t('rules')} onClick={() => resume(draft)}>
         <Icon name={draft.file ? 'file' : 'prompt'}/><span className="dpm-name" dir="rtl"><bdi dir="ltr">{draft.file?.path ?? t('rules')}</bdi></span>
+        {isMerging(draft) && <small>{t('mergeInProgress')}</small>}
       </button>)}
       <p>{t('draftNote')}</p>
     </section>}
-    <RuleList {...{ t, select, add }} active={doc.kind === 'rules'} rulesDoc={ruleDraft} onChange={editRules}/>
+    <RuleList {...{ t, select, add, mergingRules }} active={doc.kind === 'rules'} rulesDoc={ruleDraft} onChange={editRules}/>
     <section className="dpm-group"><h3>{t('global')}</h3>
       <FileRows t={t} files={listing.files.filter(file => file.scope === 'global')} selected={doc.file?.id} selectFile={selectFile}/>
     </section>
-    <ProjectSearch {...{ t, listing, call, onHit }}/>
+    <ProjectSearch {...{ t, listing, call, onHit, onScopeChange }}/>
     <Projects {...{ t, listing, selectFile, drafts, retryProject }} selected={doc.file?.id}/>
   </nav>
 }

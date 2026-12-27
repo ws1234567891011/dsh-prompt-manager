@@ -146,17 +146,34 @@ test('项目索引和按批元数据只面向所有者，不对工具和访客�
 
 test('正文检索仅限所有者，Agent、访客与未知工作区不能发起或翻页', async () => {
   const { files, manager, call, run } = setup()
-  files.indexProjects = () => [{ workspaceId: 'w', path: '/w' }]
-  const input = { query: 'q', workspaceIds: ['w'] }
+  files.indexProjects = () => [{ workspaceId: 'w', path: '/w', scopeKey: 'a'.repeat(64) }]
+  const { workspaces } = (await call('projectIndex', {})).value
+  const input = { query: 'q', workspaceIds: ['w'], scopeKeys: [workspaces[0].scopeKey] }
   for (const name of ['searchStart', 'searchNext', 'searchCancel']) {
     assert.equal(manager.query[name], undefined)
     assert.equal((await call(name, input, { principal: { kind: 'guest' } })).error.code, 'ACCESS_DENIED')
     await assert.rejects(run({ action: name }), { code: 'INVALID_REQUEST' })
   }
-  assert.equal((await call('searchStart', { ...input, workspaceIds: ['x'] })).error.code, 'INVALID_REQUEST')
+  assert.equal((await call('searchStart', { ...input, workspaceIds: ['x'] })).error.code, 'INVALID_FILE')
   const token = (await call('searchStart', input)).value
   assert.equal((await call('searchCancel', token)).value.cancelled, true)
   assert.equal((await call('searchNext', token)).error.code, 'CANCELLED')
+})
+
+test('检索范围错误通过所有者 RPC 只传递勾选项 ID，不传新路径或异常细节', async () => {
+  const { files, call } = setup()
+  const input = { query: 'q', workspaceIds: ['a', 'b', 'c'], scopeKeys: ['a', 'b', 'c'].map(id => id.repeat(64)) }
+  files.indexProjects = () => [{ workspaceId: 'a', path: '/private', scopeKey: 'd'.repeat(64) },
+    { workspaceId: 'b', path: '', scopeKey: null }, { workspaceId: 'c', path: '/c', scopeKey: input.scopeKeys[2] }]
+  const { error } = await call('searchStart', input)
+  assert.equal(error.code, 'INVALID_FILE')
+  assert.deepEqual(error.details, { changedWorkspaceIds: ['a'], unavailableWorkspaceIds: ['b'] })
+  assert.ok(!JSON.stringify(error).includes('private'))
+  files.indexProjects = () => { throw Error('private') }
+  const unavailable = (await call('searchStart', input)).error
+  assert.equal(unavailable.code, 'SEARCH_UNAVAILABLE')
+  assert.deepEqual(unavailable.details, { changedWorkspaceIds: [] })
+  assert.ok(!JSON.stringify(unavailable).includes('private'))
 })
 
 test('规则预览无副作用；排序、修改、全部关闭、清空及重启后准确恢复', async () => {

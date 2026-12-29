@@ -1,5 +1,8 @@
 import { diffLines } from 'diff'
+import { fileFormat, MAX_FILE_BYTES, storedText } from '../lib/format.js'
 import { assemble, sameRules } from '../lib/shared.js'
+import { pathKey } from './project-state.js'
+export { pathKey, updateFileStatus } from './project-state.js'
 
 export function mainSession(state) {
   // An initial snapshot or a navigation handoff is NOT the sessionless
@@ -9,7 +12,6 @@ export function mainSession(state) {
   return views.length > 1 ? undefined : views[0]?.id ?? null
 }
 
-export const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path
 export const leaf = path => path.split(/[\\/]/).filter(Boolean).at(-1) || path
 
 export function currentProject(workspaces, cwd, currentWorkspaceId) {
@@ -61,24 +63,25 @@ export function fileEndpoint(action, file) {
   return action + (file.workspaceId ? 'ProjectFile' : 'File')
 }
 
-export function updateFileStatus(listing, value) {
-  // A Git-root instruction can appear under more than one registered directory.
-  const recent = new Map(listing.recent)
-  recent.set(pathKey(value.path), { status: value.status, size: value.size, reason: value.reason })
-  const update = files => files.map(file => pathKey(file.path) !== pathKey(value.path) || (file.status === 'unavailable' && file.id !== value.id) ? file
-    : { ...file, status: value.status, size: value.size, reason: value.reason })
-  return { ...listing, recent, files: update(listing.files),
-    workspaces: listing.workspaces.map(group => ({ ...group, files: update(group.files) })) }
+export function targetEntry(file, listing) {
+  const group = file.workspaceId ? listing?.workspaces?.find(item => item.workspaceId === file.workspaceId) : listing
+  return { group, entry: group?.files?.find(item => item.id === file.id) }
 }
 
 export function targetIssue(doc, listing, sessionId) {
   const file = doc?.file
-  if (file?.scope !== 'project') return null
-  if (!file.workspaceId) return sessionId !== doc.sessionId ? 'sessionChanged' : null
-  const group = listing?.workspaces.find(item => item.workspaceId === file.workspaceId)
-  if (group?.scopeChanged) return 'workspaceChanged'
-  if (group?.pending || (!group && listing?.indexPending)) return 'loading'
-  return group?.files.some(item => item.id === file.id && item.status !== 'unavailable') ? null : 'workspaceChanged'
+  if (!file) return null
+  const local = file.scope === 'project' && !file.workspaceId
+  if (local && sessionId !== doc.sessionId) return 'sessionChanged'
+  const { group, entry } = targetEntry(file, listing)
+  if (file.workspaceId) {
+    if (group?.scopeChanged) return 'workspaceChanged'
+    if (group?.pending || (!group && listing?.indexPending)) return 'loading'
+    if (group?.scopeUnavailable || group?.projectIssue || !entry || entry.status === 'unavailable') return 'workspaceChanged'
+  }
+  if (!entry || entry.workspaceId !== file.workspaceId || entry.path !== file.path || entry.scope !== file.scope ||
+      !['exists', 'missing'].includes(entry.status) || (local && (!sessionId || listing.projectIssue))) return 'INVALID_FILE'
+  return null
 }
 
 export function rulesDoc({ revision, rules }, selected) {
@@ -96,9 +99,37 @@ export function changed(doc) {
   return !sameRules(doc.base, doc.rules)
 }
 
+// The file preview and the write receipt must agree on bytes hidden by the textarea.
+export function matchesStoredFile(file, text, value) {
+  if (!file.format || !value?.format || typeof file.format.bom !== 'boolean' ||
+      ![null, 'LF', 'CR', 'CRLF'].includes(file.format.eol) || typeof file.format.finalNewline !== 'boolean' ||
+      (file.format.mixed !== undefined && typeof file.format.mixed !== 'string')) return false
+  const stored = storedText(file.format, text)
+  if (value.size > MAX_FILE_BYTES || value.size !== new TextEncoder().encode(stored).length) return false
+  const expected = fileFormat(stored)
+  return ['bom', 'eol', 'mixed', 'finalNewline'].every(key => value.format[key] === expected[key])
+}
+
+// A preview is evidence for the local edit, never a replacement draft. Only
+// reproduce the host's documented normalization after validating the whole reply.
 export function reviewed(doc, preview) {
-  if (doc.kind === 'rules') return { ...doc, rules: preview.rules }
-  return { ...doc, text: preview.after }
+  const mismatch = () => { throw { code: 'PREVIEW_MISMATCH' } }
+  if (!preview || typeof preview !== 'object') mismatch()
+  if (doc.kind === 'rules') {
+    const rules = doc.rules.map(rule => ({ ...rule, name: rule.name.trim() }))
+    const change = sameRules(doc.base, rules) ? 'unchanged' : 'update'
+    if (preview.change !== change || preview.before !== assemble(doc.base) || preview.after !== assemble(rules) ||
+        !Array.isArray(preview.rules) || preview.rules.length !== rules.length || !rules.every((rule, i) => {
+          const other = preview.rules[i]
+          return other && other.id === rule.id && other.name === rule.name && other.enabled === rule.enabled && other.text === rule.text
+        })) mismatch()
+    return { ...doc, rules }
+  }
+  const { file } = doc, text = doc.text.replace(/\r\n?/g, '\n')
+  const change = file.version === null ? 'create' : file.text === text ? 'unchanged' : 'update'
+  if (preview.change !== change || preview.before !== file.text || preview.after !== text ||
+      !matchesStoredFile(file, text, preview)) mismatch()
+  return { ...doc, text }
 }
 
 export function destructive(doc) {

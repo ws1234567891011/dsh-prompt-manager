@@ -150,6 +150,23 @@ test('替换需明确确认，撤销仅恢复本次操作生成的草稿，不�
   }
 })
 
+test('复用还原至上次读取的原文时，清除未保存提示，撤销仍可找回原建议草稿', () => {
+  const { doc, value } = fixture()
+  const shelf = createDrafts()
+  for (const action of ['append', 'replace']) {
+    const before = { ...doc, text: action === 'append' ? '' : doc.text }
+    shelf.track(before)
+    const change = reuseChange(before, { ...value, text: doc.file.text }, action, true)
+    assert.equal(change.notice, 'reuseRestored')
+    assert.equal(change.after.proposal, undefined)
+    assert.ok(shelf.track(change.after))
+    assert.equal(shelf.entries.size, 0)
+    assert.equal(undoReuse(change.after, change), before)
+    assert.equal(undoReuse(change.after, change).proposal, 'token')
+    assert.equal(reuseChange(doc, value, action, true).notice, action === 'append' ? 'reuseAppendDone' : 'reuseReplaceDone')
+  }
+})
+
 test('按 UTF-8 字节拦截过大来源和超限追加，允许独立替换，拒绝无效字符', () => {
   const { doc, value } = fixture()
   const full = { ...value, text: '🚀'.repeat(262144) }

@@ -1,5 +1,47 @@
 import { ruleViolation } from '../lib/shared.js'
 import { fileInsights } from './insights.js'
+import { changed, reviewed, targetEntry, targetIssue } from './model.js'
+
+// A review belongs to one edit and its authorised entry, not to an entire
+// project list. Unrelated probes may replace the list while a dialog is open.
+export function reviewStamp({ doc, listing, sessionId, latest }, shelf) {
+  if (!doc || !listing || sessionId === undefined || shelf.get(doc) !== doc || targetIssue(doc, listing, sessionId)) return null
+  const { entry, group } = doc.file ? targetEntry(doc.file, listing) : {}
+  return { doc, sessionId, latest, merge: shelf.paused(doc)?.state, entry,
+    context: doc.file ? listing.projectIssue : listing.revision,
+    scope: group?.scopeKey, generation: group?.scopeGeneration, retry: group?.retryOrder, invalidated: group?.invalidated }
+}
+
+export function currentReview(stamp, view, shelf) {
+  if (!stamp || !view) return false
+  const now = reviewStamp(view, shelf)
+  return !!now && Object.keys(now).every(key => stamp[key] === now[key])
+}
+
+// Verify the response and ownership before touching the shelf: tracking a
+// clean document removes the previous draft, including any paused merge.
+export function acceptPreview(stamp, view, shelf, preview) {
+  if (!currentReview(stamp, view, shelf) || stamp.latest || stamp.merge) throw { code: 'reviewExpired' }
+  const doc = reviewed(stamp.doc, preview)
+  if (!shelf.track(doc)) throw { code: 'DRAFT_LIMIT' }
+  const canSave = changed(doc) && !(doc.file && view.listing.projectIssue === 'remote')
+  return { doc, checked: canSave ? { ...stamp, doc } : null }
+}
+
+// An external create/delete is a conflict, not a lost entry. Keep the
+// comparison action reachable even though the old save is no longer valid.
+export function entryConflict(doc, listing) {
+  if (!doc?.file) return false
+  const { entry } = targetEntry(doc.file, listing)
+  return entry?.status === (doc.file.version === null ? 'exists' : 'missing')
+}
+
+export function checkedAction(stamp, view, shelf) {
+  if (!stamp || stamp !== view?.checked || view.busy || view.conflict || view.latest ||
+      !currentReview(stamp, view, shelf)) return null
+  const { doc, listing, mode } = view
+  return saveAction(doc, stamp.doc, mode, doc.file && (listing.projectIssue === 'remote' || entryConflict(doc, listing)))
+}
 
 // The button and the review hint must agree, even when a project goes offline.
 export function saveAction(doc, checked, mode, blocked) {

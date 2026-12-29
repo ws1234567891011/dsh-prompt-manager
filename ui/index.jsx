@@ -1,6 +1,6 @@
 import React, { useLayoutEffect, useRef, useState } from 'react'
 import { CHANNEL } from '../lib/shared.js'
-import { changed, destructive, fileDoc, fileEndpoint, mainSession, payload, reviewed, rulesDoc, targetIssue, updateFileStatus } from './model.js'
+import { changed, destructive, fileDoc, fileEndpoint, mainSession, payload, rulesDoc, targetIssue, updateFileStatus } from './model.js'
 import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEditor } from './components.jsx'
 import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
@@ -8,12 +8,14 @@ import { reviewProposal } from './proposals.js'
 import { canResumeEntry, createDrafts, guardDrafts, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
 import { Merge } from './Merge.jsx'
 import { mergeDecision } from './merge.js'
-import { applyGroups, fetchBatch, invalidateProjects, projectBatches, sharedBy } from './navigation.js'
+import { applyGroups, beginGroups, fetchBatch, invalidateProjects, projectBatches, projectIndex, sharedBy } from './navigation.js'
 import { locateHit } from './find.js'
 import { Reuse } from './Reuse.jsx'
 import { Insights } from './Insights.jsx'
-import { focusFirst, listTargets, openDialog, reviewProblem, reviewShortcut, saveAction } from './review.js'
+import { acceptPreview, checkedAction, currentReview, entryConflict, focusFirst, listTargets, openDialog,
+  reviewProblem, reviewShortcut, reviewStamp } from './review.js'
 import style from './style.css'
+import pagingStyle from './paging.css'
 
 const ID = 'ws-dsh-prompt-manager'
 const conflictCodes = ['STALE_RULES', 'STALE_VERSION']
@@ -24,7 +26,7 @@ function Confirm({ question, close, t }) {
   useLayoutEffect(() => openDialog(ref.current, question.trigger), [question])
   return <dialog ref={ref} className={'dpm-confirm' + (question.preview ? ' dpm-review' : '')} aria-labelledby="dpm-question" onCancel={close}>
     <p id="dpm-question">{question.message}</p>
-    {question.preview && <Difference t={t} doc={question.preview}/>}
+    {question.preview && <Difference t={t} doc={question.preview} suggestion/>}
     <div className="dpm-line"><Button onClick={close}>{t(question.preview ? 'close' : 'cancel')}</Button>
       {question.action && <Button variant={question.safe ? 'primary' : 'danger'} onClick={() => { close(); question.action() }}>{question.label}</Button>}
     </div>
@@ -55,9 +57,26 @@ function Page({ t, useSessions, call, memory }) {
   const dirty = changed(doc)
   const isRule = doc?.kind === 'rules'
   const issue = targetIssue(doc, listing, sessionId)
+  const remoteFile = doc?.file && listing?.projectIssue === 'remote'
   const invalid = validation?.doc === doc && validation?.code === error ? validation?.field : null
-  const conflict = conflictCodes.includes(error) && dirty
+  const externalChange = dirty && !issue && !latest && entryConflict(doc, listing)
+  const conflict = externalChange || (conflictCodes.includes(error) && dirty)
   const enabled = isRule && doc.rules.filter(rule => rule.enabled).length
+  const view = { doc, listing, sessionId, latest, checked, mode, busy, conflict }
+  const live = useRef(null)
+  // Callbacks retained by a dialog or RPC must examine the last committed
+  // editor, not the render that started the request or a speculative render.
+  useLayoutEffect(() => {
+    live.current = view
+    const expired = checked && !currentReview(checked, view, shelf)
+    const close = question?.stamp && !currentReview(question.stamp, view, shelf)
+    if (expired || close) {
+      setChecked(null); setNotice(null)
+      if (close) setQuestion(null)
+      if (!issue && !conflict && !busy) setError('reviewExpired')
+    }
+    return () => { live.current = null }
+  })
 
   const cursor = positionKey(doc)
   useLayoutEffect(() => {
@@ -97,7 +116,7 @@ function Page({ t, useSessions, call, memory }) {
   async function run(task, accept, status = 'loading', onFailure) {
     const ticket = ++sequence.current
     if (mode === 'reuse') setMode('edit')
-    setBusy(status); setNotice(null); setRequestError(null)
+    setChecked(null); setBusy(status); setNotice(null); setRequestError(null)
     if (!onFailure) { setError(null); setValidation(null) }
     try {
       const result = await task()
@@ -117,26 +136,29 @@ function Page({ t, useSessions, call, memory }) {
     return true
   }
 
+  async function probeProjects(workspaceIds, ticket, retry = false) {
+    const request = { workspaceIds, retry }
+    setListing(current => beginGroups(current, request))
+    const rows = await fetchBatch(call, workspaceIds)
+    if (ticket === registry.current) setListing(current => applyGroups(current, rows, request))
+  }
   async function populate(data, active) {
     const ticket = ++registry.current
     try {
-      const { workspaces } = await call('projectIndex', {})
+      const result = await call('projectIndex', {})
       if (ticket !== registry.current) return
-      setListing(current => ({ ...current, indexPending: false, workspaces: workspaces.map(item => ({ ...item, files: [], pending: true })) }))
+      const workspaces = projectIndex(result?.workspaces, ticket)
+      setListing(current => ({ ...current, indexPending: false, workspaces }))
       for (const ids of projectBatches(workspaces, data.cwd, active, data.currentWorkspaceId)) {
-        const rows = await fetchBatch(call, ids)
+        await probeProjects(ids, ticket)
         if (ticket !== registry.current) return
-        setListing(current => applyGroups(current, rows))
       }
     } catch {
       if (ticket === registry.current) setListing(current => ({ ...current, indexPending: false, registryError: true }))
     }
   }
-  async function retryProject(id) {
-    const ticket = registry.current
-    setListing(current => ({ ...current, workspaces: current.workspaces.map(item => item.workspaceId === id ? { ...item, pending: true } : item) }))
-    const rows = await fetchBatch(call, [id])
-    if (ticket === registry.current) setListing(current => applyGroups(current, rows))
+  function retryProject(id) {
+    return probeProjects([id], registry.current, true)
   }
   function load(active = shelf.last(), focus = !!active) {
     return run(() => call('list', { sessionId }), data => {
@@ -160,8 +182,8 @@ function Page({ t, useSessions, call, memory }) {
     return () => { sequence.current++; registry.current++ }
   }, [sessionId])
 
-  function confirm(message, label, action, safe = false) {
-    setQuestion({ message, label, action, safe, trigger: question?.trigger ?? document.activeElement })
+  function confirm(message, label, action, safe = false, stamp) {
+    setQuestion({ message, label, action, safe, stamp, trigger: question?.trigger ?? document.activeElement })
   }
   function update(next) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
@@ -237,6 +259,8 @@ function Page({ t, useSessions, call, memory }) {
 
   function check() {
     if (!dirty || busy || issue || conflict || latest) return
+    const stamp = reviewStamp(view, shelf)
+    if (!stamp) { setChecked(null); setError('reviewExpired'); return }
     const problem = reviewProblem(doc)
     if (problem) {
       const next = isRule ? { ...doc, selected: problem.id } : doc
@@ -245,13 +269,16 @@ function Page({ t, useSessions, call, memory }) {
     }
     // Never authorize a save from a different draft, including after a stale comparison.
     run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc, sessionId)), preview => {
-      const next = reviewed(doc, preview)
-      shelf.track(next); setDoc(next); setChecked(preview.change === 'unchanged' ? null : next)
+      const next = acceptPreview(stamp, live.current, shelf, preview)
+      setDoc(next.doc); setChecked(next.checked)
       setLatest(null); setMode('diff'); setInEditor(true)
     }, 'working')
   }
   function compareLatest() {
+    const stamp = reviewStamp(view, shelf)
+    if (!stamp) { setError('reviewExpired'); return }
     run(() => readComparison(doc, sessionId, call), value => {
+      if (!currentReview(stamp, live.current, shelf)) throw { code: 'reviewExpired' }
       setLatest(value); setMode('diff'); setChecked(null); setInEditor(true)
       setListing(current => isRule ? { ...current, ...value } : updateFileStatus(current, value))
     })
@@ -268,14 +295,17 @@ function Page({ t, useSessions, call, memory }) {
       return
     }
     if (issue || (merged && blockAdopt)) return
+    const stamp = reviewStamp(view, shelf)
+    if (!stamp) { setError('reviewExpired'); return }
     confirm(t(decision?.question ?? 'mergeReload'), t(decision?.label ?? 'useLatest'), () => {
+      if (!currentReview(stamp, live.current, shelf)) { setError('reviewExpired'); return }
       run(() => reloadComparison(doc, latest, sessionId, call, !!merged), ({ fresh, next }) => {
-        if (!shelf.forget(doc)) return
+        if (!currentReview(stamp, live.current, shelf) || !shelf.forget(doc)) throw { code: 'reviewExpired' }
         setListing(current => isRule ? { ...current, ...fresh } : updateFileStatus(current, fresh))
         show(next)
         if (merged) setNotice('mergeAdopted')
       })
-    })
+    }, false, stamp)
   }
   function dismiss(suggestion) {
     return call('dismiss', { sessionId, token: suggestion.token })
@@ -294,22 +324,22 @@ function Page({ t, useSessions, call, memory }) {
         setListing(current => next.file ? updateFileStatus(current, next.file)
           : { ...current, revision: next.revision, rules: next.base })
       }, 'working', proposalFailure)
-      setQuestion({ message: t('reviewTarget', { target }), preview, safe: true, trigger,
+      setQuestion({ message: t(previous ? 'reviewReplacement' : 'reviewTarget', { target }), preview, safe: true, trigger,
         label: t(previous ? 'replaceDraft' : 'useProposal'),
         action: () => previous ? confirm(t('replaceProposalQ', { target }), t('replaceDraft'), accept) : accept() })
     }, 'loading', proposalFailure)
   }
   function save(confirmed = false) {
-    if (!dirty || latest || conflict || busy || checked !== doc || issue) return
+    if (!checkedAction(checked, live.current, shelf)) {
+      if (live.current?.checked === checked) { setChecked(null); setError('reviewExpired') }
+      return
+    }
     if (confirmed !== true && destructive(doc)) {
-      return confirm(isRule ? t('revokeAll') : t('clearConfirm', { path: doc.file.path }), t(saveLabel), () => save(true))
+      return confirm(isRule ? t('revokeAll') : t('clearConfirm', { path: doc.file.path }), t(saveLabel), () => save(true), false, checked)
     }
     // A previous panel may still own the in-flight write. Consume the review
     // only if this request actually starts; never queue a later automatic write.
-    void memory.save(() => run(() => {
-      setChecked(null)
-      return commitDraft(doc, sessionId, call)
-    }, ({ value, verified }) => {
+    void memory.save(() => run(() => commitDraft(doc, sessionId, call), ({ value, verified }) => {
       // Only the active page can retire its own reviewed draft, never a new
       // edit or a copy restored after navigating away during the RPC.
       if (!shelf.forget(doc)) { setError('UNKNOWN_SAVE'); return }
@@ -328,7 +358,7 @@ function Page({ t, useSessions, call, memory }) {
     if (tab === 'diff' && !latest && !conflict && dirty && !issue) { check(); return }
     setMode(tab)
   }
-  const saveLabel = saveAction(doc, checked, mode, !dirty || conflict || latest || issue)
+  const saveLabel = checkedAction(checked, view, shelf)
   const submit = saveLabel ? save : check
   const message = notice ? t(notice) : saveLabel && inEditor && !busy && !error && !requestError &&
     t('reviewReady', { action: t(saveLabel) })
@@ -339,6 +369,7 @@ function Page({ t, useSessions, call, memory }) {
   return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => reviewShortcut(event,
     question || latest || conflict || busy || !doc || mode === 'reuse' || !editor.current?.contains(event.target), check)}>
     <style>{style}</style>
+    <style>{pagingStyle}</style>
     <div className="dpm-page">
       <header className="dpm-line dpm-head" data-window-drag="">
         {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => {
@@ -356,7 +387,7 @@ function Page({ t, useSessions, call, memory }) {
         {requestError.file && <Button disabled={!!busy} onClick={() => openFile(requestError.file, requestError.search,
           requestError.refresh ? inEditor : true, requestError.refresh)}>{t('retry')}</Button>}
       </div>}
-      {error && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{t(error)}
+      {(error || externalChange) && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{t(error || 'STALE_VERSION')}
         {conflict && !issue && !latest && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
       </div>}
       {message && <div role="status" className="dpm-message ok">{message}</div>}
@@ -391,12 +422,12 @@ function Page({ t, useSessions, call, memory }) {
               returnToText.current = true; setMode('edit')
             }}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>
-            : mode === 'preview' ? <PromptPreview t={t} rules={doc.rules}/>
+            : mode === 'preview' ? <PromptPreview key={doc.revision} t={t} rules={doc.rules}/>
             : isRule ? <RuleEditor {...{ t, doc, update, add, confirm, invalid }}/>
             : <FileEditor {...{ t, doc, update, invalid }}/>}
           {mode !== 'reuse' && <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
-            {!latest && <p>{t(isRule ? 'rulesNote' : sessionId === null ? 'defaultPolicyNote' : 'fileNote')}</p>}
+            {!latest && <p>{t(isRule ? 'rulesNote' : remoteFile ? 'remoteFile' : sessionId === null ? 'defaultPolicyNote' : 'fileNote')}</p>}
             <div className="dpm-line dpm-actions">
               {latest ? <>
                 <Button disabled={!!issue} onClick={() => acceptLatest()}>{t('useLatest')}</Button>

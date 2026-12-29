@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from 'react'
+import { PagedText, WhitespaceToggle } from './PagedText.jsx'
 import { differenceBlocks, lacksFinalNewline, whitespaceText } from './whitespace.js'
 import style from './whitespace.css'
 
@@ -7,13 +8,19 @@ function Text({ text, show, t, changed = true }) {
   return <>{value}{changed && lacksFinalNewline(text) && <em className="dpm-diff-end"> ↵ {t('newline')}</em>}</>
 }
 
-export function TextDifference({ before, after, conflict, t }) {
+export function DiffMark({ kind, t }) {
+  if (kind === 'context') return <b aria-hidden="true"> </b>
+  return <b role="img" aria-label={t(kind === 'add' ? 'diffAdded' : 'diffRemoved')}>{kind === 'add' ? '+' : '−'}</b>
+}
+
+export function TextDifference({ before, after, conflict, suggestion, t }) {
   const blocks = useMemo(() => differenceBlocks(before, after), [before, after])
   const [show, setShow] = useState(false)
   const [state, setState] = useState({})
   if (blocks && !blocks.length) return <div className="dpm-empty">{t('noChanges')}</div>
 
   const base = t(conflict ? 'latest' : 'before')
+  const result = t(suggestion ? 'agentSuggestion' : 'after')
   const folds = blocks?.filter(block => block.folded) ?? []
   const open = state.blocks === blocks ? state.open : new Set()
   const allOpen = open.size === folds.length
@@ -26,18 +33,17 @@ export function TextDifference({ before, after, conflict, t }) {
   return <div className={blocks ? 'dpm-form' : 'dpm-comparison'}>
     <style>{style}</style>
     <div className="dpm-line dpm-diff-tools">
-      {blocks ? <><span className="dpm-red">− {base}</span><span className="dpm-green">＋ {t('after')}</span></>
+      {blocks ? <><span className="dpm-red">− {base}</span><span className="dpm-green">＋ {result}</span></>
         : <p>{t('fullComparison')}</p>}
       <span className="dpm-flex"/>
       {folds.length > 0 && <button type="button" className="dpm-button"
         onClick={() => setState({ blocks, open: new Set(allOpen ? [] : folds) })}>
         {t(allOpen ? 'collapseAll' : 'expandAll')}</button>}
-      <button type="button" className="dpm-button" aria-pressed={show} onClick={() => setShow(!show)}>
-        {show && '✓ '}{t('diffWhitespace')}</button>
+      <WhitespaceToggle {...{ show, setShow, t }}/>
     </div>
     {!blocks ? <>
-      <h3>{base}</h3><pre tabIndex={0} aria-label={base}><Text text={before} {...{ show, t }}/></pre>
-      <h3>{t('after')}</h3><pre tabIndex={0} aria-label={t('after')}><Text text={after} {...{ show, t }}/></pre>
+      <h3>{base}</h3><PagedText text={before} label={base} {...{ show, t }}/>
+      <h3>{result}</h3><PagedText text={after} label={result} {...{ show, t }}/>
     </> : <pre tabIndex={0} aria-label={t('diff')} className="dpm-pre dpm-diff">
       {blocks.map((block, i) => {
         const { kind, text, folded } = block
@@ -47,7 +53,7 @@ export function TextDifference({ before, after, conflict, t }) {
             <span aria-hidden="true">{expanded ? '▾ ' : '▸ '}</span>
             {t(expanded ? 'diffCollapse' : 'diffExpand', { count: folded })}</button>}
           {(!folded || expanded) && <span className={kind}>
-            <b aria-hidden="true">{kind === 'add' ? '+' : kind === 'del' ? '−' : ' '}</b>
+            <DiffMark kind={kind} t={t}/>
             <span><Text changed={kind !== 'context'} {...{ text, show, t }}/></span></span>}
         </React.Fragment>
       })}

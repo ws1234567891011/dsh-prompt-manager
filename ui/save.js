@@ -1,6 +1,5 @@
 import { sameRules } from '../lib/shared.js'
-import { fileFormat, storedText } from '../lib/format.js'
-import { fileEndpoint, fileTarget, payload } from './model.js'
+import { fileEndpoint, fileTarget, matchesStoredFile, payload } from './model.js'
 
 const refusals = new Set(['STALE_RULES', 'STALE_VERSION', 'INVALID_FILE', 'ACCESS_DENIED', 'INVALID_REQUEST', 'INVALID_TEXT',
   'UNSAFE_PATH', 'NOT_FILE', 'TOO_LARGE', 'SESSION_UNAVAILABLE', 'POLICY_UNAVAILABLE', 'OUTSIDE_WORKSPACE',
@@ -22,11 +21,7 @@ function outcome(doc, value) {
   if (value.version === null && value.status === 'missing') return 'conflict'
   if (typeof value.version !== 'string' || !value.version || value.status !== 'exists' || !value.format) return 'unknown'
   if (value.text !== text) return 'conflict'
-  const bytes = storedText(file.format, text)
-  const format = fileFormat(bytes)
-  return value.size === new TextEncoder().encode(bytes).length && value.format.bom === format.bom &&
-    value.format.eol === format.eol && value.format.mixed === format.mixed && value.format.finalNewline === format.finalNewline
-    ? 'match' : 'conflict'
+  return matchesStoredFile(file, text, value) ? 'match' : 'conflict'
 }
 
 // Never replay an ambiguous write. Only a fresh, matching version can settle it.

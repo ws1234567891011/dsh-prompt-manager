@@ -1,6 +1,7 @@
 import { MAX_FILE_BYTES } from '../lib/format.js'
 import { fileInsights } from './insights.js'
-import { compare, fileEndpoint, fileTarget, pathKey, projectGroups, targetIssue } from './model.js'
+import { changed, compare, fileDoc, fileEndpoint, fileTarget, pathKey, projectGroups, targetIssue } from './model.js'
+import { textPages } from './paging.js'
 
 export const reuseLabels = {
   reuse: ['对比复用', 'Compare & reuse'],
@@ -20,8 +21,9 @@ export const reuseLabels = {
   reuseStats: ['新增 {add} 行，删除 {del} 行', '{add} lines added, {del} removed'],
   reusePosition: ['第 {index} / {total} 处差异', 'Change {index} of {total}'],
   reusePrev: ['上一处差异', 'Previous change'], reuseNext: ['下一处差异', 'Next change'],
-  reuseLarge: ['内容过长或差异过多，已改为分页对照，不统计行数。', 'Too much text or too many changes for line counts. Compare the pages below.'],
+  reuseLarge: ['改为全文对照，不统计行数。长文本可分别翻页。', 'Showing both versions without line counts. Long texts have separate page controls.'],
   reusePage: ['第 {index} / {total} 页', 'Page {index} of {total}'],
+  reuseJumpPage: ['跳转到指定页', 'Go to page'],
   reusePrevPage: ['上一页', 'Previous page'], reuseNextPage: ['下一页', 'Next page'],
   reuseAppend: ['追加到草稿', 'Append to draft'], reuseReplace: ['替换草稿', 'Replace draft'],
   reuseAppendBytes: ['追加后 {bytes} 字节', 'After appending: {bytes} bytes'],
@@ -33,6 +35,7 @@ export const reuseLabels = {
   reuseQuestion: ['用来源全文替换目标草稿，包括尚未保存的修改？不会写入磁盘。', 'Replace the entire target draft, including unsaved edits, with the source text? Neither file will be written.'],
   reuseAppendDone: ['已追加到目标草稿，尚未保存。', 'Appended to the target draft. Not saved.'],
   reuseReplaceDone: ['已替换目标草稿，尚未保存。', 'Replaced the target draft. Not saved.'],
+  reuseRestored: ['已恢复为上次读取的内容，无需保存。离开此页前可撤销。', 'Restored the last read version. No save is needed. You can undo before leaving this page.'],
   reuseUndo: ['撤销上次复用', 'Undo last reuse'], reuseUndone: ['已还原复用前的草稿。', 'Previous draft restored.'],
   reuseNote: ['只修改目标草稿。可在此撤销上一次复用，返回编辑后再检查和保存。', 'Only the target draft changes. Undo the last reuse here, or return to the editor to review and save.'],
   reuseReturn: ['返回编辑', 'Back to editor'],
@@ -165,7 +168,11 @@ export function reuseChange(doc, source, action, confirmed = false) {
   if (action !== 'append' && !(action === 'replace' && confirmed === true)) return null
   const text = reusePlan(doc, source)[action]
   if (typeof text !== 'string') return null
-  return { before: doc, after: { ...doc, text }, sourceId: source.id, sourceVersion: source.version, action }
+  const draft = { ...doc, text }
+  const dirty = changed(draft)
+  const after = dirty ? draft : fileDoc(doc.file, doc.sessionId)
+  const notice = !dirty ? 'reuseRestored' : action === 'append' ? 'reuseAppendDone' : 'reuseReplaceDone'
+  return { before: doc, after, sourceId: source.id, sourceVersion: source.version, action, notice }
 }
 
 export function undoReuse(doc, change) {
@@ -195,19 +202,7 @@ export function reuseDifference(target, source) {
   return result
 }
 
-// Bound the rendered text even for a file consisting entirely of line breaks.
+// Keep the plain-string API for consumers that do not render whitespace markers.
 export function reusePages(text) {
-  const pages = []
-  const size = 8192
-  let offset = 0
-  while (text.length - offset > size) {
-    const chunk = text.slice(offset, offset + size)
-    const newline = chunk.lastIndexOf('\n')
-    let end = offset + (newline >= size / 2 ? newline + 1 : size)
-    if (/[\uD800-\uDBFF]/.test(text[end - 1])) end--
-    pages.push(text.slice(offset, end))
-    offset = end
-  }
-  pages.push(text.slice(offset))
-  return pages
+  return textPages(text).map(page => page.text)
 }

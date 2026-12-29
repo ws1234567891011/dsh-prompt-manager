@@ -8,7 +8,11 @@ import { createManager, rpcHandler } from '../lib/manager.js'
 import { searchEndpoints } from '../lib/search.js'
 import { fileFormat } from '../lib/format.js'
 import { fileInsights } from '../ui/insights.js'
-import { fileDoc } from '../ui/model.js'
+import { fileDoc, payload, updateFileStatus } from '../ui/model.js'
+import { createDrafts, openEntry } from '../ui/drafts.js'
+import { applyGroups, beginGroups, projectIndex } from '../ui/project-state.js'
+import { acceptPreview, checkedAction, reviewStamp } from '../ui/review.js'
+import { commitDraft } from '../ui/save.js'
 import { reuseChange, reusePlan } from '../ui/reuse.js'
 
 const MiB = 1024 * 1024
@@ -324,6 +328,58 @@ test('DSH 0.4 从默认环境读取主目录，索引、批量、读写和检索
   const page = await api.searchNext(await api.searchStart({ workspaceIds: ['quiet'], scopeKeys: [index[0].scopeKey], query: '授权' }))
   assert.deepEqual(page.hits.map(hit => hit.path), [saved.path])
   assert.equal(state.guards.length, 1)
+})
+
+test('通过所有者接口加载共享文件，预览前后失联保留草稿，重试后重新检查并只写一次', async t => {
+  const { service, state, paths, repo } = await environmentFixture(t)
+  const path = join(repo, 'AGENTS.md')
+  await writeFile(path, '\uFEFF初稿\r\n下一行\n')
+  const rpc = rpcHandler(createManager({ global: { get: () => ({ revision: 0, rules: [] }) } }, service))
+  const call = async (name, input) => {
+    const reply = await rpc(name, input, undefined, { principal: { kind: 'owner' } })
+    assert.ok(reply.ok, reply.error?.code)
+    return JSON.parse(JSON.stringify(reply.value))
+  }
+  const local = await call('list', { sessionId: 's' })
+  let listing = { ...local, workspaces: projectIndex((await call('projectIndex', {})).workspaces, 1) }
+  async function probe(workspaceIds, retry = false) {
+    const request = { workspaceIds, retry }
+    const waiting = beginGroups(listing, request)
+    listing = applyGroups(waiting, (await call('projectBatch', { workspaceIds })).workspaces, request)
+  }
+  await probe(listing.workspaces.map(item => item.workspaceId))
+  const project = id => listing.workspaces.find(item => item.workspaceId === id)
+  assert.equal(project('lost').projectIssue, 'unavailable')
+  const shared = () => [localEntry(listing), localEntry(project('s')), localEntry(project('root'))]
+  function localEntry(group) { return group.files.find(item => item.path === path) }
+  assert.equal(new Set(shared().map(entry => entry.id)).size, 3)
+  const shelf = createDrafts()
+  const { next } = await openEntry(shelf, localEntry(project('s')), 's', call)
+  const doc = { ...next, text: '新稿🌲\n第二行\n' }
+  shelf.track(doc)
+  const view = () => ({ doc, sessionId: 's', listing, latest: null })
+  const stamp = reviewStamp(view(), shelf)
+  const preview = await call('previewProjectFile', payload(doc))
+  const cwd = paths.get('env-s')
+  paths.delete('env-s')
+  await probe(['s'], true)
+  assert.equal(project('s').scopeUnavailable, true)
+  paths.set('env-s', cwd)
+  await probe(['s'], true)
+  assert.throws(() => acceptPreview(stamp, view(), shelf, preview), { code: 'reviewExpired' })
+  assert.equal(shelf.last(), doc)
+  assert.equal(state.guards.length, 0)
+  const fresh = await call('previewProjectFile', payload(doc))
+  const ready = acceptPreview(reviewStamp(view(), shelf), view(), shelf, fresh)
+  assert.equal(checkedAction(ready.checked, { ...view(), ...ready, mode: 'diff' }, shelf), 'save')
+  const { value } = await commitDraft(ready.doc, 's', call)
+  listing = updateFileStatus(listing, value)
+  assert.equal(state.guards.length, 1)
+  assert.equal(await readFile(path, 'utf8'), '\uFEFF新稿🌲\r\n第二行\n')
+  for (const entry of shared()) {
+    assert.equal(entry.size, fresh.size)
+    assert.ok(!('text' in entry) && !('version' in entry))
+  }
 })
 
 test('初次索引后，重试和检索只查询给定登记 ID，既不遍历也不复用过时的主目录', async t => {

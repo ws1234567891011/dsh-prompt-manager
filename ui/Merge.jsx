@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from 'react'
 import { Button } from './components.jsx'
 import { mergeDecision, restoreMerge } from './merge.js'
+import { PagedText, WhitespaceToggle } from './PagedText.jsx'
+import { reviewKey } from './paging.js'
 import style from './merge.css'
 
 const sides = [['base', 'mergeBase'], ['latest', 'latest'], ['draft', 'mergeDraft']]
@@ -13,7 +15,7 @@ function Columns({ values, t, render, choice, choose, restored }) {
         {choose && side !== 'base'
           ? <Button aria-pressed={choice === side} onClick={() => choose(side)}>{choice === side && '✓ '}{t(label)}</Button>
           : <h3>{t(label)}</h3>}
-        {render(values[side])}
+        {render(values[side], t(label))}
       </div>
     })}
   </div>
@@ -23,6 +25,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
   const saved = useMemo(() => shelf.paused(doc, latest)?.state, [shelf, doc, latest])
   const plan = useMemo(() => restoreMerge(doc, latest, saved), [doc, latest, saved])
   const [state, setState] = useState({})
+  const [show, setShow] = useState(false)
   const current = state.plan === plan ? state : saved
   const choices = current?.choices ?? {}, edits = current?.edits ?? {}
   const merged = plan.resolve(choices)
@@ -36,16 +39,18 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
     : { base: doc.base, latest: latest.rules, draft: doc.rules }
   const names = new Map(files ? [] : [...doc.base, ...latest.rules, ...doc.rules].map(r => [r.id, r.name || t('unnamed')]))
   const rule = r => `[${t(r.enabled ? 'on' : 'off')}] ${r.name || t('unnamed')} · ${r.id}\n${r.text}`
-  function render(value) {
+  function render(value, label) {
     if (value === undefined) return <pre>{t('mergeAbsent')}</pre>
     if (Array.isArray(value)) value = value.map((item, i) => `${i + 1}. ${typeof item === 'string' ? `${names.get(item)} · ${item}` : rule(item)}`).join('\n\n')
     else if (typeof value === 'object') value = rule(value)
     else if (typeof value === 'boolean') value = t(value ? 'on' : 'off')
-    return <pre>{value || t('mergeBlank')}{files && !!value && !value.endsWith('\n') && <small> ↵ {t('newline')}</small>}</pre>
+    if (!value) return <pre>{t('mergeBlank')}</pre>
+    return <PagedText text={value} markEnd={files} {...{ show, label, t }}/>
   }
-  return <section className="dpm-merge">
+  return <section key={reviewKey(doc, latest)} className="dpm-merge">
     <style>{style}</style>
     {saved && <p role="status">{t('mergePaused')}</p>}
+    <div className="dpm-line"><WhitespaceToggle {...{ show, setShow, t }}/></div>
     {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} restored={!!saved} {...{ t, render }}/>}
     <div className="dpm-line"><strong role="status">{pending ? t('mergePending', { count: pending }) : t('mergeReady')}</strong></div>
     {plan.conflicts.map((conflict, i) => {
@@ -68,7 +73,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
       </fieldset>
     })}
     {merged && <details><summary>{t('mergeResult')}</summary>
-      {render(files ? (merged.editing ? merged.text : undefined) : merged.rules)}</details>}
+      {render(files ? (merged.editing ? merged.text : undefined) : merged.rules, t('mergeResult'))}</details>}
     <div className="dpm-line dpm-actions"><p className="dpm-flex">{t(decision?.hint ?? 'mergeHint')}</p>
       <Button variant={decision?.question ? '' : 'primary'} disabled={!decision || (!!decision.question && blockAdopt)}
         onClick={() => merged && onAccept(merged)}>{t(decision?.label ?? 'mergeAccept')}</Button>

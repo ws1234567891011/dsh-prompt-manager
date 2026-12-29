@@ -1,5 +1,7 @@
 import React from 'react'
 import { leaf, move, projectGroups, ruleChanges, summary } from './model.js'
+import { PagedText, WhitespaceToggle } from './PagedText.jsx'
+import { PAGE_SIZE, reviewKey } from './paging.js'
 import { TextDifference } from './TextDifference.jsx'
 import { visibleGroups } from './navigation.js'
 import { ProjectSearch } from './ProjectSearch.jsx'
@@ -88,8 +90,9 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
           <Icon size={14} name={open ? 'down' : 'right'}/>
           <span className="dpm-project-heading"><span className="dpm-project-name">{group.title || leaf(group.path)}</span>
             {group.current && <small>{t(group.sessionOnly ? 'sessionEntry' : 'current')}</small>}</span>
-          <small className={group.projectIssue ? 'unavailable' : group.count ? 'exists' : ''}>
-            {group.pending ? t('loading') : group.projectIssue ? t('unavailable') : t('existingCount', { count: group.count })}</small>
+          <small className={group.projectIssue || group.retry || status === 'unavailable' ? 'unavailable' : group.count ? 'exists' : ''}>
+            {group.pending ? t('loading') : group.retry ? t('projectReadFailed') : group.projectIssue ? t('unavailable')
+              : status === 'unavailable' ? t('unavailableCount', { count: group.files.length }) : t('existingCount', { count: group.count })}</small>
           <span className="dpm-project-path" dir="rtl"><bdi dir="ltr">{group.path}</bdi></span>
         </button>
         {group.scopeChanged ? <p>{t('projectMoved')}</p> : group.workspaceId && !group.pending && (group.retry || group.projectIssue || group.files.some(f => f.status === 'unavailable')) &&
@@ -181,24 +184,35 @@ export function FileEditor({ t, doc, update, invalid }) {
 export function PromptPreview({ rules, t }) {
   const { active } = summary(rules)
   return <div className="dpm-form"><p>{t('previewNote')}</p>
-    <pre className="dpm-pre">{active || t('previewEmpty')}</pre></div>
+    <PagedText label={t('preview')} text={active || t('previewEmpty')} markEnd={false} t={t}/></div>
 }
 
-export function Difference({ doc, latest, t }) {
+function RuleBody({ rule, t }) {
+  const [show, setShow] = React.useState(false)
+  const long = rule.text.length > PAGE_SIZE
+  return <>
+    {long && <div className="dpm-line"><WhitespaceToggle {...{ show, setShow, t }}/></div>}
+    <PagedText label={`${t('ruleBody')} · ${rule.name || t('unnamed')}`} text={rule.text} markEnd={long} show={long && show} t={t}/>
+  </>
+}
+
+export function Difference({ doc, latest, suggestion = false, t }) {
   if (doc.kind === 'file' && doc.editing && (latest ?? doc.file).version === null && doc.text === '') {
     return <div className="dpm-empty">{t('emptyFile')}</div>
   }
-  if (doc.kind === 'file') return <TextDifference before={latest?.text ?? doc.file.text} after={doc.text} conflict={!!latest} t={t}/>
+  const key = reviewKey(doc, latest)
+  const labels = { conflict: !!latest, suggestion, t }
+  if (doc.kind === 'file') return <TextDifference key={key} before={latest?.text ?? doc.file.text} after={doc.text} {...labels}/>
   const changes = ruleChanges(latest?.rules ?? doc.base, doc.rules)
   const heading = r => `${r.position}. [${t(r.enabled ? 'on' : 'off')}] ${r.name || t('unnamed')}`
   if (!changes.length) return <div className="dpm-empty">{t('noChanges')}</div>
-  return <div className="dpm-rule-diffs">
+  return <div key={key} className="dpm-rule-diffs">
     {changes.map(({ id, from, to, type }) => <section key={id}>
       <h3>{t(type)}</h3>
       {from && <div className="dpm-red">− {heading(from)}</div>}
       {to && <div className="dpm-green">＋ {heading(to)}</div>}
-      {from?.text !== to?.text ? <TextDifference t={t} before={from?.text ?? ''} after={to?.text ?? ''} conflict={!!latest}/>
-        : from?.enabled !== to?.enabled && <pre>{to.text}</pre>}
+      {from?.text !== to?.text ? <TextDifference before={from?.text ?? ''} after={to?.text ?? ''} {...labels}/>
+        : from?.enabled !== to?.enabled && <RuleBody rule={to} t={t}/>}
     </section>)}
   </div>
 }

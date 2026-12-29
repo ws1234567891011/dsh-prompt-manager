@@ -8,9 +8,10 @@ export const whitespaceLabels = {
 
 // Emit a single string, not one element per marker. Only try the start of each run:
 // otherwise a long indent followed by text can cause quadratic backtracking.
-export function whitespaceText(text, show) {
+export function whitespaceText(text, show, blankToEol = true) {
   if (!show) return text
-  return text.replace(/(?<![ \t])[ \t]+(?=[\r\n]|$)/g, run => run.replaceAll(' ', '·')).replaceAll('\t', '⇥')
+  return text.replace(/(?<![ \t])[ \t]+(?=[\r\n]|$)/g, (run, offset) =>
+    !blankToEol && offset + run.length === text.length ? run : run.replaceAll(' ', '·')).replaceAll('\t', '⇥')
 }
 
 export const lacksFinalNewline = text => !!text && !/[\r\n]$/.test(text)

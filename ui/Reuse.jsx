@@ -1,31 +1,18 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MAX_FILE_BYTES } from '../lib/format.js'
 import { Button } from './components.jsx'
+import { PagedText, WhitespaceToggle } from './PagedText.jsx'
+import { DiffMark } from './TextDifference.jsx'
+import { lacksFinalNewline, whitespaceText } from './whitespace.js'
 import { openDialog } from './review.js'
-import { createReuseReader, reuseChange, reuseDifference, reuseGroups, reusePages, reusePlan,
+import { createReuseReader, reuseChange, reuseDifference, reuseGroups, reusePlan,
   reuseStatus, reuseTargetIssue, sameFile, sourceKey, undoReuse } from './reuse.js'
 import style from './reuse.css'
-
-function TextPages({ text, label, t }) {
-  const pages = useMemo(() => reusePages(text), [text])
-  const [page, setPage] = useState(0)
-  useLayoutEffect(() => { setPage(0) }, [text])
-  const current = Math.min(page, pages.length - 1)
-  return <div className="dpm-reuse-pages">
-    <div className="dpm-line"><strong>{label}</strong><span className="dpm-flex"/>
-      {pages.length > 1 && <>
-        <Button disabled={current === 0} onClick={() => setPage(current - 1)}>{t('reusePrevPage')}</Button>
-        <small aria-live="polite">{t('reusePage', { index: current + 1, total: pages.length })}</small>
-        <Button disabled={current === pages.length - 1} onClick={() => setPage(current + 1)}>{t('reuseNextPage')}</Button>
-      </>}
-    </div>
-    <pre key={current} tabIndex={0} aria-label={label}>{pages[current]}</pre>
-  </div>
-}
 
 function Comparison({ target, source, t }) {
   const diff = useMemo(() => reuseDifference(target, source), [target, source])
   const [index, setIndex] = useState(0)
+  const [show, setShow] = useState(false)
   const view = useRef(null), mark = useRef(null)
   useLayoutEffect(() => { setIndex(0) }, [diff])
   useLayoutEffect(() => {
@@ -35,10 +22,12 @@ function Comparison({ target, source, t }) {
     box.scrollTop += mark.current.getBoundingClientRect().top - box.getBoundingClientRect().top - 32
   }, [diff, index])
   if (!diff) return <>
-    <p>{t('reuseLarge')}</p>
+    <div className="dpm-line"><p className="dpm-flex">{t('reuseLarge')}</p><WhitespaceToggle {...{ show, setShow, t }}/></div>
     <div className="dpm-reuse-fallback">
-      <TextPages label={t('reuseTarget')} text={target} t={t}/>
-      <TextPages label={t('reuseSource')} text={source} t={t}/>
+      <div className="dpm-reuse-pages"><strong>{t('reuseTarget')}</strong>
+        <PagedText label={t('reuseTarget')} text={target} {...{ show, t }}/></div>
+      <div className="dpm-reuse-pages"><strong>{t('reuseSource')}</strong>
+        <PagedText label={t('reuseSource')} text={source} {...{ show, t }}/></div>
     </div>
   </>
   if (!diff.total) return null
@@ -46,6 +35,7 @@ function Comparison({ target, source, t }) {
     <div className="dpm-line">
       <strong>{t('reuseCompare')}</strong>
       <span>{t('reuseStats', { add: diff.add, del: diff.del })}</span><span className="dpm-flex"/>
+      <WhitespaceToggle {...{ show, setShow, t }}/>
       <Button icon="up" label={t('reusePrev')} disabled={diff.total < 2}
         onClick={() => setIndex((index + diff.total - 1) % diff.total)}/>
       <span aria-live="polite">{t('reusePosition', { index: index + 1, total: diff.total })}</span>
@@ -55,8 +45,8 @@ function Comparison({ target, source, t }) {
     <pre className="dpm-diff" ref={view} tabIndex={0} aria-label={t('reuseCompare')}>
       {diff.parts.map(({ kind, text, start, hunk }, i) =>
         <span key={i} className={kind} data-current={index === hunk} ref={start && index === hunk ? mark : null}>
-          <b>{kind === 'add' ? '+' : kind === 'del' ? '−' : ' '}</b>
-          <span>{text.replace(/\n$/, '')}{!text.endsWith('\n') && kind !== 'context' && <em> ↵ {t('newline')}</em>}</span>
+          <DiffMark kind={kind} t={t}/>
+          <span>{whitespaceText(text, show).replace(/\r?\n$/, '')}{lacksFinalNewline(text) && kind !== 'context' && <em> ↵ {t('newline')}</em>}</span>
         </span>)}
     </pre>
   </>
@@ -146,7 +136,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
     const next = reuseChange(doc, result.file, action, confirmed)
     if (!next || !update(next.after)) return
     setChange(next)
-    setNotice(action === 'append' ? 'reuseAppendDone' : 'reuseReplaceDone')
+    setNotice(next.notice)
   }
   function undo() {
     if (!previous || issue || pending) return
@@ -196,7 +186,8 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
     {notice && <div className="dpm-message ok" role="status">{t(notice)}</div>}
     {!invalid && source && <>
       {plan.issue && <p role="status">{t(plan.issue)}</p>}
-      {(!plan.issue || plan.issue === 'reuseBlank') && <Comparison target={doc.text} source={source.text} t={t}/>}
+      {(!plan.issue || plan.issue === 'reuseBlank') && <Comparison key={JSON.stringify([selectedKey, source.version])}
+        target={doc.text} source={source.text} t={t}/>}
       {!plan.issue && <ReuseBudget {...{ plan, appended, t }}/>}
     </>}
     <p>{t('reuseNote')}</p>

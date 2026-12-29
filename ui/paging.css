@@ -1,0 +1,26 @@
+.dpm-pager {
+  display: flex; flex-wrap: wrap; flex: none; gap: 4px; align-items: center; min-width: 0; width: 100%;
+  position: relative; font-size: 13px; container: dpm-pager / inline-size;
+}
+.dpm-pager > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.dpm-root .dpm-pager select {
+  min-width: 0; min-height: 32px; padding: 4px; border: 1px solid var(--line); border-radius: 8px;
+  background: var(--surface); color: var(--ink); cursor: pointer; font: inherit; font-variant-numeric: tabular-nums;
+}
+.dpm-root .dpm-pager .dpm-button { flex: none; font-size: 20px; padding-block: 0; line-height: 1; }
+.dpm-root .dpm-pager .dpm-button[aria-disabled=true] { cursor: not-allowed; opacity: .52; }
+.dpm-root .dpm-pager select:focus-visible, .dpm-root pre.dpm-page-text:focus-visible {
+  outline: 2px solid var(--brand); outline-offset: -2px;
+}
+.dpm-root .dpm-whitespace[aria-pressed=true] { color: var(--brand); border-color: var(--brand); background: var(--accent); }
+.dpm-root .dpm-page-hint { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; flex: none; user-select: none; }
+.dpm-root .dpm-page-text .dpm-diff-end { color: var(--muted); font-size: 11px; user-select: none; }
+.dpm-root .dpm-rule-diffs pre.dpm-page-text { max-height: 40vh; }
+@container dpm-pager (max-width: 240px) {
+  .dpm-root .dpm-pager select { width: 100%; }
+  .dpm-root .dpm-pager .dpm-button { flex: 1; }
+}
+@media (pointer: coarse) {
+  .dpm-root .dpm-pager select { min-height: 42px; font-size: 16px; }
+  .dpm-root .dpm-pager .dpm-button { width: 42px; }
+}

@@ -1,6 +1,7 @@
 import { lacksFinalNewline, whitespaceText } from './whitespace.js'
 
 export const PAGE_SIZE = 8192
+const segmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter('en', { granularity: 'grapheme' }) : null
 
 // A different target or snapshot must start at page one, even for identical text.
 // Never use a (potentially megabyte-sized) body as a React key.
@@ -23,6 +24,18 @@ export function textPages(text) {
     const chunk = text.slice(start, end)
     const newline = Math.max(chunk.lastIndexOf('\n'), chunk.lastIndexOf('\r'))
     if (newline >= PAGE_SIZE / 2) end = start + newline + 1
+    else if (segmenter && (text.charCodeAt(end - 1) > 127 || text.charCodeAt(end) > 127)) {
+      // A grapheme boundary needs left context (flags, combining marks, ZWJ)
+      // and the next code point. Never rescan a whole long line per page.
+      const boundary = segmenter.segment(text.slice(start, end + 2)).containing(end - start).index
+      // A cluster larger than a page needs a forced split. Prefer to start
+      // at a pictograph, not its selector, skin tone or following joiner.
+      if (boundary > 0) end = start + boundary
+      else {
+        const component = chunk.lastIndexOf('\u200d') + 1
+        if (component >= PAGE_SIZE - 32) end = start + component
+      }
+    }
     pages.push({ text: text.slice(start, end) })
     start = end
   }

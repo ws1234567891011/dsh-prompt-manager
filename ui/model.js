@@ -1,4 +1,4 @@
-import { diffLines } from 'diff'
+import { diffArrays } from 'diff'
 import { matchesStoredFile } from '../lib/format.js'
 export { matchesStoredFile } from '../lib/format.js'
 import { assemble, exactRules, sameRules } from '../lib/shared.js'
@@ -160,10 +160,15 @@ export function summary(rules) {
   return { active, bytes: new TextEncoder().encode(active).length, count: rules.filter(r => r.enabled).length }
 }
 
+export const MAX_DIFF_LENGTH = 300000
+// Rule text can include standalone CR as well as CRLF and LF. Keep each
+// terminator in its token so a comparison never normalizes the stored text.
+export const comparisonLines = text => text.match(/[^\r\n]*(?:\r\n?|\n)|[^\r\n]+$/g) ?? []
+
 export function compare(before, after) {
   if (before === after) return []
   // Avoid a quadratic change set or a huge token array for machine-generated documents.
-  if (before.length + after.length > 300000) return null
-  const parts = diffLines(before, after, { timeout: 80, maxEditLength: 512 })
-  return parts?.map(part => ({ kind: part.added ? 'add' : part.removed ? 'del' : 'context', text: part.value })) ?? null
+  if (before.length + after.length > MAX_DIFF_LENGTH) return null
+  const parts = diffArrays(comparisonLines(before), comparisonLines(after), { timeout: 80, maxEditLength: 512 })
+  return parts?.map(part => ({ kind: part.added ? 'add' : part.removed ? 'del' : 'context', text: part.value.join('') })) ?? null
 }

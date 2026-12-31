@@ -2,12 +2,14 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { MAX_ACTIVE_BYTES, MAX_NAME, MAX_RULES, MAX_TOTAL_BYTES } from '../lib/shared.js'
 import { rulesDoc, summary } from '../ui/model.js'
-import { bulkLabels, duplicateRule, filterRules, previewBulk, selectedRuleIds } from '../ui/bulk.js'
+import { dictionary } from '../ui/i18n.js'
+import { bulkFeedback, bulkLabels, duplicateRule, filterRules, previewBulk, selectedRuleIds } from '../ui/bulk.js'
 
 const a = { id: 'a', name: '中文 Code', text: '  😀  ', enabled: true }
 const b = { id: 'b', name: '同名', text: ' 中文\nCode ', enabled: false }
 const c = { id: 'c', name: '同名', text: '输出 [a.*b]', enabled: false }
 const draft = (rules = [a, b, c]) => rulesDoc({ revision: 7, rules }, 'c')
+const translate = labels => (key, vars = {}) => labels[key].replace(/\{(\w+)\}/g, (_, name) => vars[name])
 
 test('名称和正文都可搜索，支持跨字段多词、忽略大小写、字面符号与状态交集，保留原序号', () => {
   const { rules } = draft()
@@ -101,6 +103,85 @@ test('全组校验阻止无效勾选、无变化操作、重复 ID、空内容�
     assert.equal(review.problem, problem)
     assert.equal(review.confirm(doc, ids), null)
     assert.deepEqual(doc, before)
+  }
+})
+
+test('复制或预览筛选出的乙，均定位未勾选且被隐藏的草稿原行和首个错误字段', () => {
+  for (const [patch, code, field] of [
+    [{ name: '', text: '' }, 'RULE_NAME', 'name'], [{ text: '\n' }, 'RULE_TEXT', 'text'],
+    [{ name: '\ud800' }, 'INVALID_TEXT', 'name'], [{ text: '\0' }, 'INVALID_TEXT', 'text'],
+  ]) {
+    const doc = draft([a, { ...b, name: '乙' }, { ...c, ...patch }, { ...c, id: 'd', name: '' }])
+    doc.selected = 'b'
+    const before = structuredClone(doc)
+    const visible = filterRules(doc.rules, '乙', 'off')
+    const ids = selectedRuleIds(visible, new Set(['b']))
+    const review = previewBulk(doc, ids, true)
+    const copy = duplicateRule(doc, 'b', ' (copy)', 'copy')
+    assert.deepEqual(review.changes, [{ position: 2, id: 'b', name: '乙' }])
+    assert.equal(review.confirm(doc, ids), null)
+    assert.equal(review.current({ ...doc, rules: [a, b, c] }, ids), false)
+    assert.equal(review.current(doc, ['c']), false)
+    assert.equal(copy.doc, undefined)
+    for (const result of [review, copy]) {
+      assert.equal(result.problem, code)
+      assert.deepEqual(result.target, { code, index: 2, id: 'c', field })
+      for (const labels of [dictionary.zh, dictionary.en]) {
+        const t = translate(labels)
+        const feedback = bulkFeedback(t, result, visible)
+        assert.ok(feedback.hidden)
+        assert.match(feedback.message, /第 3 条|rule 3/)
+        assert.ok(feedback.message.includes(labels[field === 'name' ? 'ruleName' : 'ruleBody']))
+        assert.ok(feedback.message.includes(labels[code]))
+        assert.match(feedback.action, /清除筛选.*3|Clear filters.*3/)
+        const unfiltered = bulkFeedback(t, result, filterRules(doc.rules))
+        assert.equal(unfiltered.hidden, false)
+        assert.equal(unfiltered.action, t('bulkLocate', { position: 3 }))
+      }
+    }
+    assert.deepEqual(doc, before)
+  }
+})
+
+test('仅操作后超限不跳转到副本、所选规则或累计越界的其他原行', () => {
+  const doc = draft([b, { ...a, text: 'x'.repeat(MAX_ACTIVE_BYTES) }])
+  const review = previewBulk(doc, ['b'], true)
+  assert.equal(review.problem, 'ACTIVE_LIMIT')
+  assert.equal(review.before.bytes, MAX_ACTIVE_BYTES)
+  assert.equal(review.confirm(doc, ['b']), null)
+  const big = draft([{ ...c, text: 'x'.repeat(MAX_TOTAL_BYTES / 2 + 1) }])
+  const copy = duplicateRule(big, 'c', ' (copy)', 'copy')
+  assert.deepEqual(copy, { problem: 'TOTAL_LIMIT' })
+  for (const [result, key, limit] of [[review, 'bulkEnableLimit', 64], [copy, 'bulkCopyLimit', 512]]) {
+    assert.equal(result.target, undefined)
+    for (const labels of [dictionary.zh, dictionary.en]) {
+      const t = translate(labels)
+      assert.deepEqual(bulkFeedback(t, result, []), { message: t(key, { limit }) })
+    }
+  }
+})
+
+test('仅传入基准和当前规则时，复制与批量操作也能定位新建的空名称草稿', () => {
+  const doc = { revision: 1, base: [b], rules: [b, { ...c, name: '', text: '' }] }
+  const target = { code: 'RULE_NAME', index: 1, id: 'c', field: 'name' }
+  assert.deepEqual(duplicateRule(doc, 'b', ' (copy)').target, target)
+  assert.deepEqual(previewBulk(doc, ['b'], true).target, target)
+})
+
+test('原草稿已超限时按原顺序定位，批量关闭若能修复则允许确认', () => {
+  const enabled = { ...a, text: 'x'.repeat(MAX_ACTIVE_BYTES) }
+  const doc = draft([b, enabled, { ...c, enabled: true }])
+  // Enabling b would move the active limit crossing from c to a.
+  const target = { code: 'ACTIVE_LIMIT', index: 2, id: 'c', field: 'text' }
+  assert.deepEqual(previewBulk(doc, ['b'], true).target, target)
+  assert.deepEqual(duplicateRule(doc, 'b', ' (copy)').target, target)
+  const fix = previewBulk(doc, ['c'], false)
+  assert.equal(fix.problem, null)
+  assert.equal(fix.target, undefined)
+  assert.deepEqual(fix.confirm(doc, ['c']).rules, [b, enabled, c])
+  const tooBig = draft([{ ...b, text: 'x'.repeat(MAX_TOTAL_BYTES) }, c])
+  for (const result of [previewBulk(tooBig, ['b'], true), duplicateRule(tooBig, 'b', ' (copy)')]) {
+    assert.deepEqual(result.target, { code: 'TOTAL_LIMIT', index: 1, id: 'c', field: 'text' })
   }
 })
 

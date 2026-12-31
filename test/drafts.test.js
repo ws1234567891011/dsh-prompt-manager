@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { canResumeEntry, createDrafts, guardDrafts, listingTarget, openEntry, positionKey, restoreIssue, viaEntry } from '../ui/drafts.js'
+import { canResumeEntry, createDrafts, forReuse, guardDrafts, keepReuse, listingTarget, openEntry,
+  positionKey, restoreIssue, viaEntry } from '../ui/drafts.js'
 import { fileDoc, payload, rulesDoc } from '../ui/model.js'
+import { alreadyAppended, reuseChange, undoReuse } from '../ui/reuse.js'
 import { fileFormat } from '../lib/format.js'
 
 const file = id => ({ kind: 'file', sessionId: 's', editing: true, text: 'draft',
@@ -69,6 +71,50 @@ test('面板刷新保留当前未修改的文件或选中规则，初次进入�
   assert.equal(listingTarget(shelf, data, rule), rule)
   assert.equal(listingTarget(shelf, data, b), b)
   assert.deepEqual([...shelf.entries.values()], [rule, a])
+})
+
+test('跨会话从清单恢复共享草稿，复用回原文后同版刷新可撤销，切换会话、版本或入口不可继承', async () => {
+  const source = file('source').file
+  for (const scope of [{ scope: 'global' }, { scope: 'project', workspaceId: 'w' }]) {
+    const shelf = createDrafts(), entry = Object.freeze({ ...file('target').file, ...scope })
+    const original = { ...fileDoc(entry, 's1'), text: 'draft', proposal: 'token', proposedIn: 's1' }
+    const saved = Object.freeze(reuseChange(original, source, 'append').after)
+    shelf.track(saved)
+    const before = forReuse(listingTarget(shelf, {}), 's2')
+    assert.deepEqual(before, { ...saved, sessionId: 's2' })
+    assert.equal(before.file, entry)
+    assert.equal(shelf.get(before), saved)
+    assert.ok(alreadyAppended(before, source))
+    shelf.track(before)
+    const change = reuseChange(before, source, 'replace', true)
+    assert.equal(change.notice, 'reuseRestored')
+    shelf.track(change.after)
+    const active = listingTarget(shelf, {}, change.after)
+    assert.equal(shelf.get(active), undefined)
+    const refresh = async (sessionId, target = entry) => {
+      const { next, issue } = await openEntry(shelf, target, sessionId, async () => structuredClone(target))
+      assert.equal(issue, null)
+      return keepReuse('reuse', active, next) ? active : next
+    }
+    assert.equal(undoReuse(await refresh('s2'), change), before)
+    assert.equal(undoReuse(await refresh('s3'), change), null)
+    assert.equal(undoReuse(await refresh('s2', { ...entry, version: '2' }), change), null)
+    assert.equal(undoReuse(await refresh('s2', { ...entry, id: 'alias' }), change), null)
+  }
+})
+
+test('进入复用区分无会话和切换中，不迁移会话限定入口、规则或同会话文档', () => {
+  const local = file('local'), global = fileDoc({ ...local.file, scope: 'global' }, 's')
+  assert.equal(forReuse(global, undefined), global)
+  assert.equal(forReuse(global, 's'), global)
+  const detached = forReuse(global, null)
+  assert.equal(detached.sessionId, null)
+  assert.equal(forReuse(detached, null), detached)
+  for (const doc of [rule, local, fileDoc({ ...local.file, workspaceId: '' }, 's')]) {
+    assert.equal(forReuse(doc, 'other'), doc)
+    assert.equal(forReuse(doc, null), doc)
+  }
+  assert.throws(() => payload(forReuse(local, 'other'), 'other'), { code: 'sessionChanged' })
 })
 
 test('刷新失败后重新选择同一入口应重读；其他文件的失败不会导致当前文件切换', async () => {

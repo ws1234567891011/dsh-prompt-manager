@@ -1,5 +1,6 @@
 import { exactRules, validRuleSnapshot } from '../lib/shared.js'
 import { changed, fileDoc, fileEndpoint, fileTarget, pathKey, rulesDoc } from './model.js'
+import { validWorkspaceId } from './project-state.js'
 import { matchesEntry, ruleSnapshot, sameEntry, sameVersion, validFileSnapshot } from './snapshots.js'
 
 export const MAX_DRAFTS = 8
@@ -38,6 +39,15 @@ export async function readComparison(doc, sessionId, call) {
 export function listingTarget(shelf, listing, active = shelf.last()) {
   if (active?.file) return shelf.get(active) ?? active
   return shelf.entries.get('rules') ?? rulesDoc(listing, active?.selected)
+}
+
+// A restored draft can predate this session. Bind it before reuse creates
+// its undo point, never while deciding whether a refresh can keep that point.
+export function forReuse(doc, sessionId) {
+  if (doc?.kind !== 'file' || sessionId === undefined || doc.sessionId === sessionId) return doc
+  const { file } = doc
+  const shared = file.scope === 'global' || (file.scope === 'project' && validWorkspaceId(file.workspaceId))
+  return shared ? { ...doc, sessionId } : doc
 }
 
 // Undo is bound to the exact object in the reuse editor. A metadata refresh

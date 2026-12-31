@@ -40,6 +40,19 @@ test('delete vs edit or move is explicit; unchanged deletions are removed and se
   assert.equal(rules([a, a], [a]).error, 'DUPLICATE_ID')
 })
 
+test('规则删除与改名忽略名称首尾空白，正文空白仍是实际修改', () => {
+  const padded = { ...b, name: '\t b　' }, renamed = { ...b, name: 'new' }
+  const edited = { ...padded, text: ' b\n' }
+  assert.deepEqual(rules([a, c], [a, padded, c]).resolve().rules, [a, c])
+  assert.equal(rules([a, c], [a, edited, c]).conflicts[0].field, 'mergeRemove')
+  assert.deepEqual(rules([a, renamed, c], [a, edited, c]).resolve().rules[1], { ...renamed, text: edited.text })
+  const p = rules([{ ...renamed, text: 'b ' }], [{ ...edited, name: ' new ' }])
+  assert.deepEqual(p.conflicts.map(x => x.field), ['ruleBody'])
+  assert.deepEqual(p.resolve(['draft']).rules, [{ ...renamed, text: edited.text }])
+  assert.equal(rules([b], [{ ...b, name: ' new ' }]).resolve().rules[0].name, ' new ')
+  assert.deepEqual(rules([rule('x')], [rule('x', { name: ' x ' })]).resolve().rules, [rule('x')])
+})
+
 test('order choice never drops additions; insertions in separate gaps merge automatically', () => {
   const x = rule('x'), y = rule('y')
   const p = rules([b, a, x, c], [a, y, c, b])
@@ -117,6 +130,42 @@ test('ambiguity, moves, size and edit limits fall back to whole-file manual reso
     assert.equal(p.resolve(), null)
     assert.equal(p.resolve([{ text: 'manual' }]).text, 'manual')
   }
+})
+
+test('跨区块移入或移出末行遇到另一侧删改时，须确认全文并保留所选原文', () => {
+  for (const base of ['A\nB\nC', 'A\nB\nC\n']) {
+    for (const [move, change] of [
+      ['B\nC\nA', 'B\nC'], ['B\nC\nA', 'X\nB\nC'], ['C\nA\nB', 'A\nB'], ['C\nA\nB\n', 'A\nB\nX\n'],
+    ]) for (const [latest, draft] of [[move, change], [change, move]]) {
+      const p = texts(latest, draft, base)
+      assert.deepEqual(p.conflicts.map(x => x.field), ['mergeWhole'])
+      assert.equal(p.resolve(), null)
+      assert.equal(p.resolve(['latest']).text, latest)
+      assert.equal(p.resolve(['draft']).text, draft)
+    }
+  }
+  // The last edit also removes an A; it must not hide the earlier deletion.
+  assert.equal(texts('X\nB\nA\nC', 'B\nC\nA', 'A\nB\nA\nC').conflicts[0].field, 'mergeWhole')
+})
+
+test('同一处增减末尾换行或空行不是移动，行内空白不作归一化', () => {
+  assert.equal(texts('X\nB\nC', 'A\nB\nC\n', 'A\nB\nC').resolve().text, 'X\nB\nC\n')
+  assert.equal(texts('X\nB\nC\n', 'A\nB\nC', 'A\nB\nC\n').resolve().text, 'X\nB\nC')
+  assert.equal(texts('X\nB\nC', 'A\nB\nC\n\n', 'A\nB\nC').resolve().text, 'X\nB\nC\n\n')
+  assert.equal(texts('A\nB\nX\nD', 'A\n\nB\nC\nD\n', 'A\nB\nC\nD').resolve().text, 'A\n\nB\nX\nD\n')
+  assert.equal(texts('A\nZ\nC', 'B\nC\nA ', 'A\nB\nC').resolve().text, 'Z\nC\nA ')
+})
+
+test('从共享入口恢复移动冲突后，采用对比版本不会带回已删除的行', () => {
+  const shelf = createDrafts(), doc = { ...fileDoc(file, 's'), text: 'two\nthree\none' }
+  const text = 'two\nthree\n', latest = { ...file, version: '2', text, size: text.length, format: fileFormat(text) }
+  shelf.track(doc); shelf.pause(doc, latest, { plan: planMerge(doc, latest), choices: ['latest'] })
+  const alias = viaEntry(doc, { ...latest, id: 'alias', workspaceId: 'two' }, 'new')
+  shelf.track(alias)
+  const saved = shelf.paused(alias), plan = restoreMerge(alias, saved.latest, saved.state)
+  const merged = plan.resolve(saved.state.choices)
+  assert.deepEqual(payload(merged), { workspaceId: 'two', id: 'alias', version: '2', text })
+  assert.equal(mergeDecision(merged).label, 'mergeAdopt')
 })
 
 test('file creation/deletion need confirmation, and a different project is never accepted', () => {

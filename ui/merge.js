@@ -57,6 +57,8 @@ export function mergeProgress(conflicts, choices) {
 }
 
 const fields = ['name', 'text', 'enabled']
+// Match the dirty check (sameRules) without rewriting the chosen draft fields.
+const sameField = (key, a, b) => key === 'name' ? a?.name.trim() === b?.name.trim() : a?.[key] === b?.[key]
 const equalOrder = (a, b) => a.length === b.length && a.every((id, i) => id === b[i])
 
 // Preserve the preferred order; place the other side's unique IDs before their next shared neighbour.
@@ -82,12 +84,12 @@ function mergeRules(doc, latest, ask) {
       const order = [...(r ? remote : draft).keys()]
       const ids = [...base.keys()].filter(key => order.includes(key))
       const moved = ids.some(key => (ids.indexOf(key) < ids.indexOf(id)) !== (order.indexOf(key) < order.indexOf(id)))
-      if (moved || fields.some(key => b[key] !== (r ?? d)[key])) rows.set(id, ask({ field: 'mergeRemove', id, base: b, latest: r, draft: d }))
+      if (moved || fields.some(key => !sameField(key, b, r ?? d))) rows.set(id, ask({ field: 'mergeRemove', id, base: b, latest: r, draft: d }))
       continue
     }
     const values = fields.map(key => {
-      if (r[key] === d[key] || b?.[key] === d[key]) return () => r[key]
-      if (b?.[key] === r[key]) return () => d[key]
+      if (sameField(key, r, d) || sameField(key, b, d)) return () => r[key]
+      if (sameField(key, b, r)) return () => d[key]
       const field = { name: 'ruleName', text: 'ruleBody', enabled: 'mergeEnabled' }[key]
       return ask({ field, id, base: b?.[key], latest: r[key], draft: d[key] })
     })
@@ -123,6 +125,23 @@ function edits(base, next, backwards) {
   return changes
 }
 
+const lines = text => text.match(/[^\n]*\n|[^\n]+$/g) ?? []
+
+// A moved line may gain or lose its LF at EOF. Within one edit that difference
+// alone is just a newline change, not a separate deletion and reinsertion.
+function hasMove(source, changes) {
+  const removed = new Map()
+  for (const edit of changes) for (const line of source.slice(edit.start, edit.end)) {
+    if (!removed.has(line)) removed.set(line, new Set())
+    removed.get(line).add(edit)
+  }
+  return changes.some(edit => lines(edit.text).some(line => {
+    if (removed.has(line)) return true
+    const owners = removed.get(line.endsWith('\n') ? line.slice(0, -1) : line + '\n')
+    return owners && (owners.size > 1 || !owners.has(edit))
+  }))
+}
+
 function mergeFile(doc, latest, ask) {
   const base = doc.file.text, draft = doc.text
   const result = text => ({ ...againstLatest(doc, latest), text })
@@ -138,16 +157,13 @@ function mergeFile(doc, latest, ask) {
   if (doc.file.version === null && latest.version !== null && draft !== latest.text) return manual('mergeCreated')
   if (base.length + latest.text.length + draft.length > 300000) return manual('mergeWhole')
   if (latest.text === draft || latest.text === base || draft === base) return () => result(draft === base ? latest.text : draft)
-  const lines = text => text.match(/[^\n]*\n|[^\n]+$/g) ?? []
   const source = lines(base), all = []
   for (const [side, text] of [['latest', latest.text], ['draft', draft]]) {
     const next = lines(text)
     if (Math.max(source.length, next.length) > 12000) return manual('mergeWhole')
     const changes = edits(source, next, false)
     if (!changes || JSON.stringify(changes) !== JSON.stringify(edits(source, next, true))) return manual('mergeWhole')
-    // A move looks like deletion + insertion. Resolving only the deletion could duplicate the moved text.
-    const removed = new Set(changes.flatMap(e => source.slice(e.start, e.end)))
-    if (changes.some(e => lines(e.text).some(line => removed.has(line)))) return manual('mergeWhole')
+    if (hasMove(source, changes)) return manual('mergeWhole')
     all.push(...changes.map(change => ({ ...change, side })))
   }
   all.sort((a, b) => a.start - b.start || a.end - b.end)

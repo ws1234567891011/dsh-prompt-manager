@@ -1,4 +1,4 @@
-import { compare } from './model.js'
+import { compare, comparisonLines, MAX_DIFF_LENGTH } from './model.js'
 
 export const whitespaceLabels = {
   diffWhitespace: ['显示制表符 (⇥) 和行尾空格 (·)', 'Show tabs (⇥) and trailing spaces (·)'],
@@ -16,25 +16,25 @@ export function whitespaceText(text, show, blankToEol = true) {
 
 export const lacksFinalNewline = text => !!text && !/[\r\n]$/.test(text)
 
-// Limit tokenization before calling diffLines, even for a file made only of blank lines.
+// Limit tokenization before comparing, even for a file made only of blank lines.
 function tooManyLines(text) {
   let count = 0
-  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) {
-    if (++count > 30000) return true
+  for (let i = 0; i < text.length; i++) {
+    if ((text[i] === '\r' || (text[i] === '\n' && text[i - 1] !== '\r')) && ++count > 30000) return true
   }
   return false
 }
 
 // Preserve the compare() contract (null = full preview, [] = no changes). Each change
 // keeps three lines of context on either side; an expanded fold is still one text block.
-export function differenceBlocks(before, after) {
+export function differenceBlocks(before, after, maxChange = Infinity) {
   if (before === after) return []
-  if (tooManyLines(before) || tooManyLines(after)) return null
+  if (before.length + after.length > MAX_DIFF_LENGTH || tooManyLines(before) || tooManyLines(after)) return null
   const parts = compare(before, after)
-  if (!parts) return null
+  if (!parts || parts.some(part => part.kind !== 'context' && part.text.length > maxChange)) return null
   return parts.flatMap((part, index) => {
     if (part.kind !== 'context') return [part]
-    const lines = part.text.match(/[^\n]*\n|[^\n]+$/g) ?? []
+    const lines = comparisonLines(part.text)
     const start = index === 0 ? 0 : 3
     const end = lines.length - (index === parts.length - 1 ? 0 : 3)
     if (end - start < 2) return [part]

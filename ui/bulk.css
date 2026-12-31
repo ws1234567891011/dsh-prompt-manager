@@ -8,6 +8,11 @@
 .dpm-rule-bulk [role=status] { color: var(--brand); }
 .dpm-rule-bulk small { display: block; font-size: 11px; margin: 0 0 6px; }
 .dpm-root .dpm-rule-bulk .dpm-button { flex: 1 1 auto; font-size: 12px; padding: 4px 6px; }
+.dpm-bulk-problem { margin-block: 6px 12px; }
+.dpm-rule-bulk .dpm-bulk-problem p { padding: 4px 2px; margin-bottom: 4px; }
+.dpm-bulk-problem p:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.dpm-rule-bulk:has(.dpm-bulk-problem .dpm-button) { position: static; }
+.dpm-rule-bulk .dpm-bulk-problem .dpm-button { width: 100%; }
 .dpm-rules label { cursor: pointer; display: flex; align-items: center; gap: 5px; min-height: 30px; }
 .dpm-root .dpm-rules input[type=checkbox] { accent-color: var(--brand); margin: 0; cursor: pointer; width: 15px; height: 15px; }
 .dpm-rules input[type=checkbox]:focus-visible, .dpm-bulk-review ul:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; }

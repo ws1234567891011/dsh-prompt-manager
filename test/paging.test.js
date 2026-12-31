@@ -61,6 +61,27 @@ test('混合换行和中文、表情在页界无损往返，不拆代理对或 C
   checkPages('行\t  \r\n\r   🙂\n中文😀\t '.repeat(6000))
 })
 
+test('常见组合字符、连字、地区旗帜和家庭表情在页界保留完整字形', () => {
+  for (const cluster of ['e\u0301', '👩‍💻', '👨‍👩‍👧‍👦', '✍🏽', '🇨🇳', '7️⃣', 'क्‍ष', '각']) {
+    for (let split = 1; split < cluster.length; split++) {
+      const prefix = '汉'.repeat(PAGE_SIZE - split)
+      const pages = checkPages(prefix + cluster + '末行')
+      assert.equal(pages[0].text, prefix, `${cluster} at ${split}`)
+      assert.equal(pages[1].text, cluster + '末行')
+    }
+  }
+})
+
+test('超过一整页的单个字素仍有界前进，不让连接符、变体选择符或肤色修饰符独占中间页', () => {
+  for (const text of ['👩\u200d'.repeat(5461) + '💻', 'A' + '\u0301'.repeat(6 * PAGE_SIZE),
+    '❤\uFE0F\u200d'.repeat(5461) + '🔥', '👩🏾\u200d'.repeat(5461) + '💻']) {
+    const pages = checkPages(text)
+    assert.ok(pages.length <= Math.ceil(text.length / PAGE_SIZE) + 1)
+    assert.ok(pages.slice(0, -1).every(page => page.text.length >= PAGE_SIZE - 5))
+    assert.ok(!pages.some(page => /^[\u200d\uFE0F\p{Emoji_Modifier}]/u.test(page.text)))
+  }
+})
+
 test('空白标记以整行而非当前页为准，跨多页的缩进与行尾空格分开判断', () => {
   const indent = ' '.repeat(1024 * 1024)
   const pages = checkPages(indent + '\t正文')

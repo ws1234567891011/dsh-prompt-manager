@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react'
 import { PagedText, WhitespaceToggle } from './PagedText.jsx'
+import { PAGE_SIZE } from './paging.js'
 import { differenceBlocks, lacksFinalNewline, whitespaceText } from './whitespace.js'
 import style from './whitespace.css'
 
@@ -13,14 +14,15 @@ export function DiffMark({ kind, t }) {
   return <b role="img" aria-label={t(kind === 'add' ? 'diffAdded' : 'diffRemoved')}>{kind === 'add' ? '+' : '−'}</b>
 }
 
-export function TextDifference({ before, after, conflict, suggestion, t }) {
-  const blocks = useMemo(() => differenceBlocks(before, after), [before, after])
+export function TextDifference({ before, after, conflict, suggestion, label, t }) {
+  const blocks = useMemo(() => differenceBlocks(before, after, label ? PAGE_SIZE : Infinity), [before, after, label])
   const [show, setShow] = useState(false)
   const [state, setState] = useState({})
   if (blocks && !blocks.length) return <div className="dpm-empty">{t('noChanges')}</div>
 
   const base = t(conflict ? 'latest' : 'before')
   const result = t(suggestion ? 'agentSuggestion' : 'after')
+  const describe = side => label ? `${label} · ${side}` : side
   const folds = blocks?.filter(block => block.folded) ?? []
   const open = state.blocks === blocks ? state.open : new Set()
   const allOpen = open.size === folds.length
@@ -42,9 +44,9 @@ export function TextDifference({ before, after, conflict, suggestion, t }) {
       <WhitespaceToggle {...{ show, setShow, t }}/>
     </div>
     {!blocks ? <>
-      <h3>{base}</h3><PagedText text={before} label={base} {...{ show, t }}/>
-      <h3>{result}</h3><PagedText text={after} label={result} {...{ show, t }}/>
-    </> : <pre tabIndex={0} aria-label={t('diff')} className="dpm-pre dpm-diff">
+      {(!label || before) && <><h3>{base}</h3><PagedText text={before} label={describe(base)} {...{ show, t }}/></>}
+      {(!label || after) && <><h3>{result}</h3><PagedText text={after} label={describe(result)} {...{ show, t }}/></>}
+    </> : <pre tabIndex={0} aria-label={describe(t('diff'))} className="dpm-pre dpm-diff">
       {blocks.map((block, i) => {
         const { kind, text, folded } = block
         const expanded = open.has(block)

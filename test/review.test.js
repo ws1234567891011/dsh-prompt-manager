@@ -3,11 +3,64 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { ruleProblem, MAX_ACTIVE_BYTES, MAX_RULES, MAX_TOTAL_BYTES } from '../lib/shared.js'
 import { fileFormat, MAX_FILE_BYTES } from '../lib/format.js'
-import { listTargets, reviewProblem, reviewShortcut, saveAction } from '../ui/review.js'
+import { listTargets, reviewProblem, reviewShortcut, ruleReview, RULE_PAGE_SIZE, saveAction } from '../ui/review.js'
+import { payload, rulesDoc } from '../ui/model.js'
 import { dictionary } from '../ui/i18n.js'
 
 const rule = (id, patch = {}) => ({ id: String(id), name: `规则 ${id}`, text: 'a', enabled: true, ...patch })
 const inspect = rules => reviewProblem({ kind: 'rules', rules, selected: 'unrelated' })
+
+test('移除首条时只顺移不算修改，首个删除可直接定位至最后页末项', () => {
+  const before = Array.from({ length: MAX_RULES }, (_, i) => rule(i, { name: '同名' }))
+  const after = before.slice(1)
+  const { counts, pages, firstRemoval } = ruleReview(before, after)
+  assert.equal(RULE_PAGE_SIZE, 4)
+  assert.deepEqual(counts, { added: 0, modified: 0, shifted: 127, removed: 1 })
+  assert.equal(pages.length, 32)
+  assert.equal(firstRemoval, 127)
+  const removed = pages[Math.floor(firstRemoval / RULE_PAGE_SIZE)].items[firstRemoval % RULE_PAGE_SIZE]
+  assert.equal(removed.type, 'removed')
+  assert.equal(removed.from.position, 1)
+  assert.equal(removed.id, '0')
+  assert.equal(pages[0].items[0].type, 'shifted')
+  assert.equal(pages[0].items[0].to.position, 1)
+  assert.equal(ruleReview(before, before).firstRemoval, -1)
+  assert.deepEqual(ruleReview(before, before).pages, [])
+})
+
+test('审阅保留所有实际修改和删除的原顺序，不按名称合并，不把翻页状态写入提交内容', () => {
+  const before = Array.from({ length: MAX_RULES }, (_, i) => rule(i, { name: 'A', enabled: false }))
+  const after = before.map(row => ({ ...row, id: `new-${row.id}` }))
+  const draft = { ...rulesDoc({ revision: 23, rules: before }), rules: after }
+  const original = structuredClone(draft)
+  const { pages, counts, firstRemoval } = ruleReview(draft.base, draft.rules)
+  assert.deepEqual(counts, { added: 128, modified: 0, shifted: 0, removed: 128 })
+  assert.equal(firstRemoval, 128)
+  assert.equal(pages.length, 64)
+  assert.deepEqual(pages.flatMap(p => p.items.map(change => change.id)), [...after, ...before].map(row => row.id))
+  for (const [i, page] of pages.entries()) {
+    assert.deepEqual([page.from, page.to, page.total], [4 * i + 1, 4 * i + 4, 256])
+    assert.equal(page.items.length, RULE_PAGE_SIZE)
+  }
+  assert.deepEqual(payload(draft), { revision: 23, rules: original.rules })
+  assert.deepEqual(draft, original)
+})
+
+test('启停、改名和改正文即使伴随顺移也只算一次实质修改，删除项可在同页或跨页', () => {
+  const before = Array.from({ length: 6 }, (_, i) => rule(i))
+  const after = [rule(1, { enabled: false }), rule(2, { name: '次序' }), rule(3, { text: 'a ' }), before[4], before[5]]
+  const { pages, counts, firstRemoval } = ruleReview(before, after)
+  assert.deepEqual(counts, { added: 0, modified: 3, shifted: 2, removed: 1 })
+  assert.deepEqual(pages[0].items.map(item => item.type), ['modified', 'modified', 'modified', 'shifted'])
+  assert.equal(firstRemoval, 5)
+  assert.deepEqual([pages[1].from, pages[1].to, pages[1].total], [5, 6, 6])
+  assert.equal(ruleReview(before.slice(0, 4), after.slice(0, 3)).firstRemoval, 3)
+  for (const lang of Object.values(dictionary)) {
+    for (const key of ['reviewFirstRemoval', 'reviewItem', 'reviewAllRules', 'reviewAllSuggested', 'shifted']) assert.ok(lang[key])
+    assert.match(lang.removeQ, /\{position\}/)
+    assert.match(lang.reviewCounts, /\{shifted\}/)
+  }
+})
 
 test('仅已检查的当前对比页显示实际的保存操作，编辑、复用和失效时不提示保存', () => {
   for (const [doc, key] of [[{ kind: 'rules' }, 'apply'], [{ file: { version: null } }, 'createFile'], [{ file: { version: 'v' } }, 'save']]) {

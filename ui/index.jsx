@@ -6,14 +6,14 @@ import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
 import { reviewProposal } from './proposals.js'
 import { checkedListing } from './snapshots.js'
-import { canResumeEntry, createDrafts, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
+import { canResumeEntry, createDrafts, forReuse, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
 import { Merge } from './Merge.jsx'
 import { mergeDecision } from './merge.js'
 import { applyGroups, beginGroups, fetchBatch, invalidateProjects, projectBatches, projectIndex, sharedBy } from './navigation.js'
 import { locateHit } from './find.js'
 import { Reuse } from './Reuse.jsx'
 import { Insights } from './Insights.jsx'
-import { acceptPreview, checkedAction, currentReview, entryConflict, focusFirst, listTargets, openDialog,
+import { acceptPreview, checkedAction, currentReview, entryConflict, focusFirst, listTargets, openDialog, problemDraft,
   reviewProblem, reviewShortcut, reviewStamp } from './review.js'
 import style from './style.css'
 import pagingStyle from './paging.css'
@@ -52,6 +52,7 @@ function Page({ t, useSessions, call, memory }) {
   const editor = useRef(null)
   const returning = useRef(false)
   const returnToText = useRef(false)
+  const reviewFocus = useRef(null)
   const [validation, setValidation] = useState(null)
   const jump = useRef(null)
   const [currentHit, setCurrentHit] = useState(null)
@@ -102,6 +103,15 @@ function Page({ t, useSessions, call, memory }) {
   useLayoutEffect(() => {
     if (!busy && inEditor && invalid && mode === 'edit') focusFirst(editor.current, [`#dpm-${invalid}`])
   }, [validation, invalid, busy, inEditor, mode])
+
+  useLayoutEffect(() => {
+    if (!reviewFocus.current || busy) return
+    const target = reviewFocus.current
+    reviewFocus.current = null
+    if (target === doc && inEditor && mode === 'diff') {
+      focusFirst(editor.current, ['.dpm-rule-pages select', '.dpm-rule-diffs h3', '.dpm-diff-tools button', '.dpm-tabs [aria-pressed=true]'])
+    }
+  }, [doc, busy, inEditor, mode])
 
   useLayoutEffect(() => {
     if (!jump.current || busy) return
@@ -214,15 +224,24 @@ function Page({ t, useSessions, call, memory }) {
     if (isRule && latest) { setInEditor(true); return true }
     return editRules({ ...ruleDraft, selected: id ?? null }, tab)
   }
-  function editRules(next, tab = 'edit') {
+  function locateProblem(problem) {
+    if (busy || mergingRules || shelf.get(ruleDraft) !== ruleDraft) return false
+    const next = problemDraft(ruleDraft, problem)
+    return !!next && editRules(next, 'edit', problem)
+  }
+  function editRules(next, tab = 'edit', problem) {
     if (mergingRules && next.rules !== ruleDraft.rules) { setError('mergeLocked'); return false }
     if (!show(next, tab)) return false
+    const report = issue => {
+      if (issue) setError(issue)
+      else if (problem) { setValidation({ ...problem, doc: next }); setError(problem.code) }
+    }
     if (!isRule && changed(next)) {
       run(() => readComparison(next, sessionId, call), data => {
-        setListing(current => ({ ...current, ...data })); setError(shelf.issue(next, data))
+        setListing(current => ({ ...current, ...data })); report(shelf.issue(next, data))
       })
     } else if (isRule && conflict) setError('STALE_RULES')
-    else if (changed(next)) setError(shelf.issue(next, listing))
+    else if (changed(next)) report(shelf.issue(next, listing))
     return true
   }
   function add() {
@@ -288,13 +307,15 @@ function Page({ t, useSessions, call, memory }) {
     if (!stamp) { setChecked(null); setError('reviewExpired'); return }
     const problem = reviewProblem(doc)
     if (problem) {
-      const next = isRule ? { ...doc, selected: problem.id } : doc
-      show(next)
+      const next = isRule ? problemDraft(doc, problem) : doc
+      if (!next) { setError(problem.code); return }
+      if (!show(next)) return
       setValidation({ ...problem, doc: next }); setError(problem.code); return
     }
     // Never authorize a save from a different draft, including after a stale comparison.
     run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc, sessionId)), preview => {
       const next = acceptPreview(stamp, live.current, shelf, preview)
+      reviewFocus.current = next.doc
       setDoc(next.doc); setChecked(next.checked)
       setLatest(null); setMode('diff'); setInEditor(true)
     }, 'working')
@@ -382,6 +403,10 @@ function Page({ t, useSessions, call, memory }) {
   function switchTab(tab) {
     if (tab !== 'diff') setChecked(null)
     if (tab === 'diff' && !latest && !conflict && dirty && !issue) { check(); return }
+    if (tab === 'reuse' && mode !== 'reuse') {
+      const next = forReuse(doc, sessionId)
+      if (next !== doc && !update(next)) return
+    }
     setMode(tab)
   }
   const saveLabel = checkedAction(checked, view, shelf)
@@ -438,7 +463,7 @@ function Page({ t, useSessions, call, memory }) {
         <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing(current => ({ ...current, suggestion: null })), 'loading', proposalFailure)}>{t('dismiss')}</Button>
       </div>}
       {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
-        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, resume, retryProject, call }} drafts={shelf.entries}
+        <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, locateProblem, resume, retryProject, call }} drafts={shelf.entries}
           currentHit={currentHit} isMerging={draft => draft === doc ? !!latest : !!shelf.paused(draft)}
           onScopeChange={(searched, result) => setListing(current => invalidateProjects(current, searched, result))}
           onHit={(hit, query, caseSensitive) => selectFile(hit, { query, caseSensitive })}/>

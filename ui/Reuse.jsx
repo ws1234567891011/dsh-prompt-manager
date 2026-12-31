@@ -43,16 +43,17 @@ function Comparison({ target, source, t }) {
         onClick={() => setIndex((index + 1) % diff.total)}/>
     </div>
     <pre className="dpm-diff" ref={view} tabIndex={0} aria-label={t('reuseCompare')}>
-      {diff.parts.map(({ kind, text, start, hunk }, i) =>
+      {diff.parts.map(({ kind, text, start, hunk, blankLines }, i) =>
         <span key={i} className={kind} data-current={index === hunk} ref={start && index === hunk ? mark : null}>
           <DiffMark kind={kind} t={t}/>
-          <span>{whitespaceText(text, show).replace(/\r?\n$/, '')}{lacksFinalNewline(text) && kind !== 'context' && <em> ↵ {t('newline')}</em>}</span>
+          <span>{whitespaceText(text, show)}{lacksFinalNewline(text) && kind !== 'context' && <em> ↵ {t('newline')}</em>}</span>
+          {!!blankLines && <em>{t('reuseBlankLines', { count: blankLines })}</em>}
         </span>)}
     </pre>
   </>
 }
 
-function ReuseBudget({ plan, appended, t }) {
+function ReuseBudget({ plan, notice, t }) {
   function outcome(label, bytes, issue) {
     if (bytes == null && !issue) return null
     return <span className={issue ? 'dpm-red' : undefined}>
@@ -64,7 +65,8 @@ function ReuseBudget({ plan, appended, t }) {
   return <div className="dpm-line" role="status" aria-atomic="true">
     <small>{t(plan.replaceBytes == null ? 'insightUnknown' : 'reuseBudget')}</small>
     {outcome('reuseReplaceBytes', plan.replaceBytes, plan.replaceIssue)}
-    {!appended && outcome('reuseAppendBytes', plan.appendBytes, plan.appendIssue)}
+    {plan.appendIssue === 'reuseAlreadyAppended' ? (!notice || notice === 'reuseUndone') && <small>{t(plan.appendIssue)}</small>
+      : outcome('reuseAppendBytes', plan.appendBytes, plan.appendIssue)}
   </div>
 }
 
@@ -107,7 +109,6 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
   const invalid = issue || (id && !selected ? 'reuseLost' : selected && sameFile(doc.file, selected) ? 'reuseSame' : null)
   const plan = useMemo(() => source && reusePlan(doc, source), [doc, source])
   const previous = undoReuse(doc, change)
-  const appended = previous && change.action === 'append' && change.sourceId === source?.id && change.sourceVersion === source?.version
   const ready = !invalid && !pending && source && source.id === selected?.id && !plan.issue
   const canReplace = ready && plan.replace != null
 
@@ -189,14 +190,14 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
       {plan.issue && <p role="status">{t(plan.issue)}</p>}
       {(!plan.issue || plan.issue === 'reuseBlank') && <Comparison key={JSON.stringify([selectedKey, source.version])}
         target={doc.text} source={source.text} t={t}/>}
-      {!plan.issue && <ReuseBudget {...{ plan, appended, t }}/>}
+      {!plan.issue && <ReuseBudget {...{ plan, notice, t }}/>}
     </>}
     <p>{t('reuseNote')}</p>
     <div className="dpm-line">
       {previous && <Button disabled={pending} onClick={undo}>{t('reuseUndo')}</Button>}
       <span className="dpm-flex"/>
       <Button disabled={!canReplace} onClick={() => setQuestion(true)}>{t('reuseReplace')}</Button>
-      <Button icon="add" variant="primary" disabled={!ready || plan.append == null || !!appended}
+      <Button icon="add" variant="primary" disabled={!ready || plan.append == null}
         onClick={() => read(id, 'append')}>{t('reuseAppend')}</Button>
     </div>
     {question && canReplace && <ConfirmReplace target={doc.file.path} source={source.path} t={t}

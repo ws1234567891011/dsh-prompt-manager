@@ -1,6 +1,6 @@
 import { ruleViolation } from '../lib/shared.js'
 import { fileInsights } from './insights.js'
-import { changed, reviewed, targetEntry, targetIssue } from './model.js'
+import { changed, reviewed, ruleChanges, targetEntry, targetIssue } from './model.js'
 
 // A review belongs to one edit and its authorised entry, not to an entire
 // project list. Unrelated probes may replace the list while a dialog is open.
@@ -59,6 +59,36 @@ export function reviewProblem(doc) {
   return { code: problem === 'INVALID_TEXT' ? problem : 'TOO_LARGE', field: 'text' }
 }
 
+// A filter or a dialog can outlive a field error. Resolve the original row
+// against the current rules, not the subset visible in the library.
+export function problemDraft(doc, problem) {
+  if (doc?.kind !== 'rules' || !problem) return null
+  const current = reviewProblem(doc)
+  if (!current || ['code', 'index', 'field', 'id'].some(key => current[key] !== problem[key])) return null
+  if (doc.rules.some((rule, index) => index !== current.index && rule.id === current.id)) return null
+  return { ...doc, selected: current.id }
+}
+
+// Only the visible page mounts line diffs. The summary and the save target
+// always cover the entire comparison, including removals after the last edit.
+export const RULE_PAGE_SIZE = 4
+export function ruleReview(before, after) {
+  const changes = ruleChanges(before, after)
+  const counts = { added: 0, modified: 0, shifted: 0, removed: 0 }
+  const pages = []
+  for (const change of changes) {
+    const { from, to } = change
+    if (from && to && from.enabled === to.enabled && from.name === to.name && from.text === to.text) change.type = 'shifted'
+    counts[change.type]++
+  }
+  for (let i = 0; i < changes.length; i += RULE_PAGE_SIZE) {
+    const items = changes.slice(i, i + RULE_PAGE_SIZE)
+    pages.push({ items, from: i + 1, to: i + items.length, total: changes.length })
+  }
+  const firstRemoval = changes.findIndex(change => change.type === 'removed')
+  return { pages, counts, firstRemoval }
+}
+
 // No write callback is provided to this handler, even on the confirmed diff tab.
 export function reviewShortcut(event, blocked, review) {
   if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 's') return
@@ -75,13 +105,14 @@ export const listTargets = kind => [
     : ['.dpm-project-toggle[data-selected=true]', '.dpm-projects input[type=search]']),
 ]
 
-export function focusFirst(root, targets) {
+export function focusFirst(root, targets, block = 'nearest') {
   if (!root?.isConnected) return
   for (const target of targets) {
     const item = typeof target === 'string' ? root.querySelector(target) : target
     if (!item || !root.contains(item) || item.matches(':disabled') || !item.getClientRects().length) continue
     item.focus({ preventScroll: true })
-    item.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    if (!item.matches(':focus')) continue
+    item.scrollIntoView({ block, inline: 'nearest' })
     return
   }
 }

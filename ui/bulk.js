@@ -1,5 +1,6 @@
-import { MAX_NAME, MAX_RULES, ruleProblem } from '../lib/shared.js'
+import { MAX_ACTIVE_BYTES, MAX_NAME, MAX_RULES, MAX_TOTAL_BYTES, ruleProblem } from '../lib/shared.js'
 import { summary } from './model.js'
+import { reviewProblem } from './review.js'
 
 export const bulkLabels = {
   bulkSearch: ['搜索规则名称或正文', 'Search rule names or text'],
@@ -23,6 +24,15 @@ export const bulkLabels = {
   bulkUnchanged: ['没有需要更改的规则。', 'No rules would change.'],
   bulkCopy: ['复制第 {position} 条：{name}（副本默认关闭）', 'Duplicate rule {position}: {name} (disabled copy)'],
   bulkCopySuffix: ['（副本）', ' (copy)'],
+  bulkDraftProblem: ['当前草稿第 {position} 条 · {field}：{reason}', 'Draft rule {position} · {field}: {reason}'],
+  bulkDraftHidden: ['当前草稿第 {position} 条（已被筛选隐藏）· {field}：{reason}', 'Draft rule {position} (filtered out) · {field}: {reason}'],
+  bulkLocate: ['定位第 {position} 条', 'Go to rule {position}'],
+  bulkReveal: ['清除筛选并定位第 {position} 条', 'Clear filters and go to rule {position}'],
+  bulkLocateFailed: ['无法定位，请重新检查草稿。', 'Could not locate the field. Review the draft again.'],
+  bulkEnableLimit: ['启用所选规则后，启用正文将超过 {limit} KiB。请减少勾选或缩短正文。',
+    'Enabling this selection would exceed the {limit} KiB limit. Select fewer rules or shorten the text.'],
+  bulkCopyLimit: ['复制后全部正文将超过 {limit} KiB。请先缩短正文。',
+    'A copy would exceed the {limit} KiB total text limit. Shorten the text first.'],
 }
 
 // Keep the original position even when the results are a subset of the draft.
@@ -47,6 +57,28 @@ function activeUsage(rules) {
   return { count, bytes }
 }
 
+// Validate the result first: disabling a rule may fix an over-budget draft.
+// Only an error already present in the draft has a field to navigate to.
+function validateChange(doc, rules) {
+  const problem = ruleProblem(rules)
+  if (!problem) return null
+  const target = reviewProblem({ kind: 'rules', rules: doc.rules })
+  return target?.code === problem ? { problem, target } : { problem }
+}
+
+export function bulkFeedback(t, { problem, target }, visible) {
+  if (!target) {
+    if (problem === 'ACTIVE_LIMIT') return { message: t('bulkEnableLimit', { limit: MAX_ACTIVE_BYTES / 1024 }) }
+    if (problem === 'TOTAL_LIMIT') return { message: t('bulkCopyLimit', { limit: MAX_TOTAL_BYTES / 1024 }) }
+    return { message: t(problem) }
+  }
+  const position = target.index + 1
+  const hidden = !visible.some(row => row.position === position && row.rule.id === target.id)
+  const field = t(target.field === 'name' ? 'ruleName' : 'ruleBody')
+  return { hidden, message: t(hidden ? 'bulkDraftHidden' : 'bulkDraftProblem', { position, field, reason: t(problem) }),
+    action: t(hidden ? 'bulkReveal' : 'bulkLocate', { position }) }
+}
+
 export function previewBulk(doc, ids, enabled) {
   const selected = new Set(ids)
   const changes = []
@@ -60,7 +92,8 @@ export function previewBulk(doc, ids, enabled) {
     changes.push({ position: index + 1, id: rule.id, name: rule.name })
     return { ...rule, enabled }
   })
-  const problem = ruleProblem(rules) || (typeof enabled !== 'boolean' ? 'INVALID_REQUEST'
+  const violation = validateChange(doc, rules)
+  const problem = violation?.problem || (typeof enabled !== 'boolean' ? 'INVALID_REQUEST'
     : found !== selected.size || ids.length !== selected.size ? 'bulkStale'
     : !changes.length ? 'bulkUnchanged' : null)
 
@@ -71,7 +104,7 @@ export function previewBulk(doc, ids, enabled) {
   const current = (draft, selection) => reviewed === stamp(draft, selection)
   return {
     enabled, changes, count: ids.length, before: activeUsage(doc.rules), after: activeUsage(rules),
-    totalBytes, problem, current,
+    totalBytes, problem, target: violation?.target, current,
     confirm(draft, selection) {
       if (problem || !current(draft, selection)) return null
       return { ...draft, rules }
@@ -87,6 +120,5 @@ export function duplicateRule(doc, sourceId, suffix, newId = crypto.randomUUID()
   // MAX_NAME is a UTF-16 limit; don't leave half of an emoji before the suffix.
   const name = source.name.trim().slice(0, MAX_NAME - suffix.length).replace(/[\uD800-\uDBFF]$/, '') + suffix
   const rules = [...doc.rules, { id: newId, name, text: source.text, enabled: false }]
-  const problem = ruleProblem(rules)
-  return problem ? { problem } : { doc: { ...doc, rules, selected: newId } }
+  return validateChange(doc, rules) ?? { doc: { ...doc, rules, selected: newId } }
 }

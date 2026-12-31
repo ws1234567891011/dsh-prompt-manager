@@ -20,6 +20,7 @@ export const reuseLabels = {
   reuseChanged: ['来源已更改，草稿未变。请重新读取并核对差异。', 'The source changed. Your draft is intact. Reload and review the changes.'],
   reuseCompare: ['目标草稿 → 来源文件', 'Target draft → source file'],
   reuseStats: ['新增 {add} 行，删除 {del} 行', '{add} lines added, {del} removed'],
+  reuseBlankLines: ['空行：{count} 行', 'Blank lines: {count}'],
   reusePosition: ['第 {index} / {total} 处差异', 'Change {index} of {total}'],
   reusePrev: ['上一处差异', 'Previous change'], reuseNext: ['下一处差异', 'Next change'],
   reuseLarge: ['改为全文对照，不统计行数。长文本可分别翻页。', 'Showing both versions without line counts. Long texts have separate page controls.'],
@@ -35,6 +36,7 @@ export const reuseLabels = {
   reuseInvalidDraft: ['目标草稿含无效字符，无法追加。请返回编辑修正。', 'Cannot append to a draft with invalid characters. Return to the editor to fix the draft.'],
   reuseQuestion: ['用来源全文替换目标草稿，包括尚未保存的修改？不会写入磁盘。', 'Replace the entire target draft, including unsaved edits, with the source text? Neither file will be written.'],
   reuseAppendDone: ['已追加到目标草稿，尚未保存。', 'Appended to the target draft. Not saved.'],
+  reuseAlreadyAppended: ['此版本的来源文件已追加到当前草稿。', 'This version of the source file is already in the draft.'],
   reuseReplaceDone: ['已替换目标草稿，尚未保存。', 'Replaced the target draft. Not saved.'],
   reuseRestored: ['已恢复为上次读取的内容，无需保存。离开此页前可撤销。', 'Restored the last read version. No save is needed. You can undo before leaving this page.'],
   reuseUndo: ['撤销上次复用', 'Undo last reuse'], reuseUndone: ['已还原复用前的草稿。', 'Previous draft restored.'],
@@ -145,6 +147,20 @@ function candidate(format, text, tooLarge) {
   return { text: issue ? null : text, issue, size }
 }
 
+// Unlike sourceKey (the authorized entry), an append belongs to a shared file version.
+const appends = Symbol('appends')
+const versionKey = file => JSON.stringify([pathKey(file.path), file.version])
+
+// Review and switching entries can copy a draft without changing its content.
+function appendedSources(doc) {
+  const state = doc?.[appends]
+  if (state && state.text === doc.text && state.target === versionKey(doc.file)) return state.sources
+}
+
+export function alreadyAppended(doc, source) {
+  return !!source && !!appendedSources(doc)?.has(versionKey(source))
+}
+
 export function reusePlan(doc, source) {
   if (doc?.kind !== 'file' || !doc.editing || source?.status !== 'exists') return { issue: 'INVALID_FILE' }
   if (sameFile(doc.file, source)) return { issue: 'reuseSame' }
@@ -154,7 +170,8 @@ export function reusePlan(doc, source) {
   if (!source.text.trim()) return { issue: 'reuseBlank' }
   // Mixed line endings are positional. Measuring the source separately and adding sizes is not equivalent.
   const replace = candidate(doc.file.format, source.text, 'reuseReplaceLong')
-  const append = doc.text.length > MAX_FILE_BYTES ? { text: null, issue: 'reuseLong' }
+  const append = alreadyAppended(doc, source) ? { text: null, issue: 'reuseAlreadyAppended' }
+    : doc.text.length > MAX_FILE_BYTES ? { text: null, issue: 'reuseLong' }
     : candidate(doc.file.format, appendText(doc.text, source.text), 'reuseLong')
   return {
     append: append.text, appendIssue: append.issue, appendBytes: append.size,
@@ -169,6 +186,10 @@ export function reuseChange(doc, source, action, confirmed = false) {
   const draft = { ...doc, text }
   const dirty = changed(draft)
   const after = dirty ? draft : fileDoc(doc.file, doc.sessionId)
+  // Copy only the source keys, not the undo chain. Never modify the prior draft.
+  if (action === 'append') {
+    after[appends] = { target: versionKey(doc.file), text, sources: new Set(appendedSources(doc)).add(versionKey(source)) }
+  } else delete after[appends]
   const notice = !dirty ? 'reuseRestored' : action === 'append' ? 'reuseAppendDone' : 'reuseReplaceDone'
   return { before: doc, after, sourceId: source.id, sourceVersion: source.version, action, notice }
 }
@@ -192,10 +213,11 @@ export function reuseDifference(target, source) {
   const result = { add: 0, del: 0, total: 0 }
   result.parts = parts.map(({ kind, text }, index) => {
     if (kind === 'context') return { kind, text }
-    result[kind] += lineCount(text)
+    const lines = lineCount(text)
+    result[kind] += lines
     const start = index === 0 || parts[index - 1].kind === 'context'
     if (start) result.total++
-    return { kind, text, hunk: result.total - 1, start }
+    return { kind, text, hunk: result.total - 1, start, blankLines: /^[\r\n]+$/.test(text) ? lines : 0 }
   })
   return result
 }

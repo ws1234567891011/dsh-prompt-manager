@@ -1,6 +1,7 @@
 import React from 'react'
-import { leaf, move, projectGroups, ruleChanges, summary } from './model.js'
-import { PagedText, WhitespaceToggle } from './PagedText.jsx'
+import { leaf, move, projectGroups, summary } from './model.js'
+import { PageControls, PagedText, WhitespaceToggle } from './PagedText.jsx'
+import { focusFirst, RULE_PAGE_SIZE, ruleReview } from './review.js'
 import { PAGE_SIZE, reviewKey } from './paging.js'
 import { TextDifference } from './TextDifference.jsx'
 import { visibleGroups } from './navigation.js'
@@ -107,7 +108,7 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, drafts, isMerging, resume, retryProject, call, onHit, onScopeChange, currentHit }) {
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, locateProblem, drafts, isMerging, resume, retryProject, call, onHit, onScopeChange, currentHit }) {
   return <nav className="dpm-library" aria-label={t('title')}>
     {!!drafts.size && <section className="dpm-group">
       <h3>{t('dirty')}<span>{drafts.size} / {MAX_DRAFTS}</span></h3>
@@ -118,7 +119,7 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, m
       </button>)}
       <p>{t('draftNote')}</p>
     </section>}
-    <RuleList {...{ t, select, add, mergingRules }} active={doc.kind === 'rules'} rulesDoc={ruleDraft} onChange={editRules}/>
+    <RuleList {...{ t, select, add, mergingRules, locateProblem }} active={doc.kind === 'rules'} rulesDoc={ruleDraft} onChange={editRules}/>
     <section className="dpm-group"><h3>{t('global')}</h3>
       <FileRows t={t} files={listing.files.filter(file => file.scope === 'global')} selected={doc.file?.id} selectFile={selectFile}/>
     </section>
@@ -143,7 +144,7 @@ export function RuleEditor({ t, doc, update, add, confirm, invalid }) {
   const change = patch => update({ ...doc, rules: doc.rules.map(r => r === rule ? { ...r, ...patch } : r) })
   const reorder = by => update({ ...doc, rules: move(doc.rules, index, by) })
   function remove() {
-    confirm(t('removeQ', { name: rule.name || t('unnamed') }), t('remove'), () => {
+    confirm(t('removeQ', { position: index + 1, name: rule.name || t('unnamed') }), t('remove'), () => {
       const rules = doc.rules.filter(r => r !== rule)
       update({ ...doc, rules, selected: (rules[index] ?? rules.at(-1))?.id ?? null })
     })
@@ -187,12 +188,12 @@ export function PromptPreview({ rules, t }) {
     <PagedText label={t('preview')} text={active || t('previewEmpty')} markEnd={false} t={t}/></div>
 }
 
-function RuleBody({ rule, t }) {
+function RuleBody({ rule, label, t }) {
   const [show, setShow] = React.useState(false)
   const long = rule.text.length > PAGE_SIZE
   return <>
     {long && <div className="dpm-line"><WhitespaceToggle {...{ show, setShow, t }}/></div>}
-    <PagedText label={`${t('ruleBody')} · ${rule.name || t('unnamed')}`} text={rule.text} markEnd={long} show={long && show} t={t}/>
+    <PagedText label={`${label} · ${t('ruleBody')}`} text={rule.text} markEnd={long} show={long && show} t={t}/>
   </>
 }
 
@@ -203,16 +204,44 @@ export function Difference({ doc, latest, suggestion = false, t }) {
   const key = reviewKey(doc, latest)
   const labels = { conflict: !!latest, suggestion, t }
   if (doc.kind === 'file') return <TextDifference key={key} before={latest?.text ?? doc.file.text} after={doc.text} {...labels}/>
-  const changes = ruleChanges(latest?.rules ?? doc.base, doc.rules)
+  return <RuleDifference key={key} before={latest?.rules ?? doc.base} after={doc.rules} {...labels}/>
+}
+
+function RuleDifference({ before, after, t, conflict, suggestion }) {
+  const { pages, counts, firstRemoval } = React.useMemo(() => ruleReview(before, after), [before, after])
+  const [position, setPosition] = React.useState(null)
+  const list = React.useRef(null)
+  const current = position?.pages === pages ? position.index : 0
+  const page = pages[current]
+  React.useLayoutEffect(() => {
+    // Leave room for the original position and name below the focused heading.
+    if (position?.pages === pages && position.locate) focusFirst(list.current, ['[data-first-removal]'], 'start')
+  }, [pages, position])
+  if (!page) return <div className="dpm-empty">{t('noChanges')}</div>
   const heading = r => `${r.position}. [${t(r.enabled ? 'on' : 'off')}] ${r.name || t('unnamed')}`
-  if (!changes.length) return <div className="dpm-empty">{t('noChanges')}</div>
-  return <div key={key} className="dpm-rule-diffs">
-    {changes.map(({ id, from, to, type }) => <section key={id}>
-      <h3>{t(type)}</h3>
-      {from && <div className="dpm-red">− {heading(from)}</div>}
-      {to && <div className="dpm-green">＋ {heading(to)}</div>}
-      {from?.text !== to?.text ? <TextDifference before={from?.text ?? ''} after={to?.text ?? ''} {...labels}/>
-        : from?.enabled !== to?.enabled && <RuleBody rule={to} t={t}/>}
-    </section>)}
-  </div>
+  return <>
+    {(pages.length > 1 || firstRemoval > 0) && <div className="dpm-rule-pages">
+      <div className="dpm-line"><strong role="status" aria-atomic="true">{t('reviewRange', { from: page.from, to: page.to, total: page.total })}</strong>
+        <small>{t('reviewCounts', counts)}</small>
+        {firstRemoval > 0 && <Button onClick={() => setPosition({ pages, index: Math.floor(firstRemoval / RULE_PAGE_SIZE), locate: true })}>
+          {t('reviewFirstRemoval')}</Button>}
+      </div>
+      {pages.length > 1 && <>
+        <PageControls {...{ pages, current, t }} setPage={index => setPosition({ pages, index })} label={t('reviewRules')}/>
+        <small>{t(suggestion ? 'reviewAllSuggested' : 'reviewAllRules')}</small>
+      </>}
+    </div>}
+    <div key={current} ref={list} className="dpm-rule-diffs">
+      {page.items.map(({ id, from, to, type }, i) => {
+        const label = t('reviewItem', { index: page.from + i, type: t(type) })
+        return <section key={id}>
+          <h3 tabIndex={-1} data-first-removal={page.from + i - 1 === firstRemoval || undefined}>{label}</h3>
+          {from && <div className="dpm-red">− <bdi>{heading(from)}</bdi></div>}
+          {to && <div className="dpm-green">＋ <bdi>{heading(to)}</bdi></div>}
+          {from?.text !== to?.text ? <TextDifference before={from?.text ?? ''} after={to?.text ?? ''} {...{ label, conflict, suggestion, t }}/>
+            : <><small>{t('reviewUnchangedText')}</small><RuleBody rule={to} {...{ label, t }}/></>}
+        </section>
+      })}
+    </div>
+  </>
 }

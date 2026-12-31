@@ -1,15 +1,34 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MAX_ACTIVE_BYTES, MAX_RULES, MAX_TOTAL_BYTES } from '../lib/shared.js'
-import { duplicateRule, filterRules, previewBulk, selectedRuleIds } from './bulk.js'
+import { bulkFeedback, duplicateRule, filterRules, previewBulk, selectedRuleIds } from './bulk.js'
 import { openDialog } from './review.js'
 import style from './bulk.css'
 
-function BulkReview({ t, review, total, cancel, confirm }) {
+function BulkProblem({ t, result, visible, locate, inline = false }) {
+  const alert = useRef(null)
+  const [failed, setFailed] = useState(null)
+  const { message, action, hidden } = bulkFeedback(t, result, visible)
+  // A copy button may be dozens of rows below the error. Put the message
+  // and its next keyboard action in reach, without stealing dialog focus.
+  useLayoutEffect(() => {
+    if (inline && result.problem !== 'bulkStale') alert.current?.focus()
+  }, [inline, result])
+  return <div className="dpm-bulk-problem">
+    <p ref={alert} tabIndex={inline ? -1 : undefined} role="alert" aria-atomic="true" id="dpm-bulk-error" className="dpm-red">
+      {message}{failed === result && ` ${t('bulkLocateFailed')}`}
+    </p>
+    {action && <button type="button" className="dpm-button" aria-describedby="dpm-bulk-error"
+      onClick={() => { if (!locate(result.target, hidden)) setFailed(result) }}>{action}</button>}
+  </div>
+}
+
+function BulkReview({ t, review, total, cancel, confirm, visible, locate }) {
   const ref = useRef(null)
   useLayoutEffect(() => openDialog(ref.current), [])
   const { before, after, totalBytes, enabled, changes, count, problem } = review
   const title = t(enabled ? 'bulkEnableTitle' : 'bulkDisableTitle')
   return <dialog className="dpm-confirm dpm-bulk-review" ref={ref} aria-label={title} onCancel={cancel}
+    aria-describedby={problem ? 'dpm-bulk-error' : undefined}
     onKeyDown={event => {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault(); event.stopPropagation()
@@ -30,7 +49,7 @@ function BulkReview({ t, review, total, cancel, confirm }) {
         <small>{t(enabled ? 'off' : 'on')} → {t(enabled ? 'on' : 'off')}</small>
       </li>)}
     </ul>}
-    {problem ? <p role="alert" className="dpm-red">{t(problem)}</p> : <p>{t('bulkDraftOnly')}</p>}
+    {problem ? <BulkProblem {...{ t, visible, locate }} result={review}/> : <p>{t('bulkDraftOnly')}</p>}
     <div className="dpm-line">
       <button type="button" className="dpm-button" onClick={cancel}>{t('cancel')}</button>
       <button type="button" className="dpm-button primary" disabled={!!problem} onClick={confirm}>{t('bulkConfirm')}</button>
@@ -38,7 +57,7 @@ function BulkReview({ t, review, total, cancel, confirm }) {
   </dialog>
 }
 
-export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRules }) {
+export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRules, locateProblem }) {
   const { rules, selected, revision } = rulesDoc
   const [query, setQuery] = useState('')
   const [status, setStatus] = useState('all')
@@ -52,12 +71,12 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRu
   const filtering = !!query.trim() || status !== 'all'
   const stale = review && !review.current(rulesDoc, ids)
 
-  useLayoutEffect(() => { setProblem(null) }, [rules])
+  useLayoutEffect(() => { setProblem(null) }, [rules, revision, mergingRules])
   useLayoutEffect(() => {
     if (all.current) all.current.indeterminate = ids.length > 0 && ids.length < visible.length
     // A rename, removal or toggle in the editor can hide a checked row too.
     if (ids.length < checked.size) setChecked(new Set(ids))
-    if (stale) { setReview(null); setProblem('bulkStale') }
+    if (stale) { setReview(null); setProblem({ problem: 'bulkStale' }) }
   }, [ids, visible, checked, stale])
   useLayoutEffect(() => { setChecked(new Set()); setReview(null) }, [revision, mergingRules])
 
@@ -75,15 +94,22 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRu
   function preview(enabled) {
     setProblem(null); setReview(previewBulk(rulesDoc, ids, enabled))
   }
+  function locate(target, hidden) {
+    if (review && !review.current(rulesDoc, ids)) return false
+    if (!locateProblem(target)) return false
+    if (hidden) filter()
+    else { setProblem(null); setReview(null) }
+    return true
+  }
   function confirm() {
     const next = review.confirm(rulesDoc, ids)
     setReview(null)
-    if (!next) { setProblem('bulkStale'); return }
+    if (!next) { setProblem({ problem: 'bulkStale' }); return }
     if (onChange(next)) setChecked(new Set())
   }
   function copy(id) {
     const result = duplicateRule(rulesDoc, id, t('bulkCopySuffix'))
-    if (result.problem) { setProblem(result.problem); return }
+    if (result.problem) { setProblem(result); return }
     if (onChange(result.doc)) setChecked(new Set())
   }
   if (mergingRules) return <section className="dpm-group dpm-rules">
@@ -120,7 +146,7 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRu
           <button type="button" className="dpm-button" onClick={() => preview(false)}>{t('bulkDisable')}</button>
         </div>
       </>}
-      {problem && <p role="alert" className="dpm-red">{t(problem)}</p>}
+      {problem && <BulkProblem {...{ t, visible, locate }} result={problem} inline/>}
     </div>}
     {visible.map(({ rule, position }) => {
       const name = rule.name || t('unnamed')
@@ -149,6 +175,6 @@ export function RuleList({ t, rulesDoc, active, select, add, onChange, mergingRu
     <button type="button" className="dpm-row" onClick={() => select(selected ?? rules[0]?.id, 'preview')}>
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
         <path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>{t('preview')}</button>
-    {review && !stale && <BulkReview t={t} review={review} total={rules.length} cancel={() => setReview(null)} confirm={confirm}/>}
+    {review && !stale && <BulkReview {...{ t, review, visible, locate, confirm }} total={rules.length} cancel={() => setReview(null)}/>}
   </section>
 }

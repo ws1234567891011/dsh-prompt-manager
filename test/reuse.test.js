@@ -1,10 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileFormat, MAX_FILE_BYTES } from '../lib/format.js'
-import { fileDoc, payload } from '../ui/model.js'
+import { fileDoc, payload, reviewed } from '../ui/model.js'
 import { reviewProblem } from '../ui/review.js'
 import { createDrafts, keepReuse, listingTarget, MAX_DRAFTS, openEntry } from '../ui/drafts.js'
-import { sourceKey, createReuseReader, reuseChange, reuseDifference, reuseGroups, reuseLabels, reusePages,
+import { alreadyAppended, sourceKey, createReuseReader, reuseChange, reuseDifference, reuseGroups, reuseLabels, reusePages,
   reusePlan, reuseStatus, reuseTargetIssue, sameFile, undoReuse } from '../ui/reuse.js'
 
 const readResult = (entry, text, version = 'v') => ({ ...entry, text, version, size: Buffer.byteLength(text), format: fileFormat(text) })
@@ -153,6 +153,63 @@ test('追加只补足必要的段落间隔，不裁剪正文和尾部换行', ()
     ['', 'a\n', 'a\n'], ['b', 'a', 'b\n\na'], ['b\n', 'a', 'b\n\na'],
     ['b\n', '\na', 'b\n\na'], ['b\n\n\n', ' a\n', 'b\n\n\n a\n'], ['b', '\n\na', 'b\n\na'],
   ]) assert.equal(reusePlan({ ...doc, text: before }, { ...value, text: after }).append, expected)
+})
+
+test('同一来源换项目或会话入口仍不能重复追加；重新读取必须核对所选入口', async () => {
+  const data = fixture(), { doc, listing, value } = data
+  const alias = { ...value, id: 'another', workspaceId: 'A', path: 'd:/OTHER/agents.md' }
+  listing.workspaces[0].files.push(alias)
+  const reader = createReuseReader(), calls = []
+  const context = { ...data, groupKey: 'workspace:A', call: (...args) => { calls.push(args); return alias } }
+  assert.deepEqual(await reader.read(context, alias.id, value), { error: 'reuseLost' })
+  const preview = await reader.read(context, alias.id)
+  assert.deepEqual(calls, [['readProjectFile', { workspaceId: 'A', id: alias.id }]])
+  const { after } = reuseChange(doc, value, 'append')
+  for (const entry of [value, preview.file, { ...value, id: 'session', workspaceId: undefined }]) {
+    assert.equal(alreadyAppended(after, entry), true)
+    const plan = reusePlan(after, entry)
+    assert.equal(plan.appendIssue, 'reuseAlreadyAppended')
+    assert.equal(plan.append, null)
+    assert.equal(reuseChange(after, entry, 'append'), null)
+    assert.equal(reuseChange(after, entry, 'replace', true).after.text, value.text)
+  }
+  assert.equal(alreadyAppended(after, null), false)
+  assert.ok(reuseChange(after, { ...alias, version: 'v2' }, 'append'))
+  const unix = { ...value, path: '/Repo/AGENTS.md' }
+  const another = reuseChange(after, unix, 'append').after
+  assert.ok(reuseChange(another, { ...unix, path: '/repo/AGENTS.md' }, 'append'))
+})
+
+test('追加记录随草稿保留；交替追加、撤销、编辑、替换和切换目标时不会串用', () => {
+  const { doc, value, global } = fixture(), shelf = createDrafts()
+  const other = readResult(global, '另一段')
+  const first = reuseChange(doc, value, 'append')
+  shelf.track(first.after)
+  assert.equal(reuseChange(shelf.get(doc), value, 'append'), null)
+  const second = reuseChange(first.after, other, 'append')
+  assert.equal(reuseChange(second.after, value, 'append'), null)
+  const restored = undoReuse(second.after, second)
+  assert.equal(reuseChange(restored, value, 'append'), null)
+  assert.ok(reuseChange(restored, other, 'append'))
+  assert.ok(reuseChange(undoReuse(restored, first), value, 'append'))
+  for (const next of [{ ...restored, text: '另行编辑' }, { ...restored, file: { ...doc.file, path: '/other' } },
+    { ...restored, file: { ...doc.file, version: 'v2' } },
+    reuseChange(restored, other, 'replace', true).after]) assert.ok(reuseChange(next, value, 'append'))
+  assert.deepEqual(payload(second.after), { workspaceId: 'A', id: 'a', version: 'base', text: '草稿\n\n来源\n\n另一段' })
+})
+
+test('检查和切换到同版本的目标共享入口不会丢失追加记录，也不会借用原入口写入', async () => {
+  const { doc, value, shared, sessionId } = fixture(), shelf = createDrafts()
+  const target = readResult(doc.file, doc.file.text, 'base')
+  const { after } = reuseChange({ ...doc, file: target }, value, 'append')
+  const checked = reviewed(after, { change: 'update', before: target.text, after: after.text,
+    size: Buffer.byteLength(after.text), format: fileFormat(after.text) })
+  assert.equal(reuseChange(checked, value, 'append'), null)
+  shelf.track(checked)
+  const { next, issue } = await openEntry(shelf, shared, sessionId, () => readResult(shared, target.text, 'base'))
+  assert.equal(issue, null)
+  assert.equal(reuseChange(next, value, 'append'), null)
+  assert.deepEqual(payload(next), { workspaceId: 'B', id: 'shared', version: 'base', text: after.text })
 })
 
 test('替换需明确确认，撤销仅恢复本次操作生成的草稿，不覆盖后续编辑或切换后的文档', () => {
@@ -362,6 +419,21 @@ test('按草稿到来源的方向统计真正的行数，相邻增删合为一�
   assert.deepEqual(reuseDifference('x', 'x'), { parts: [], add: 0, del: 0, total: 0 })
   assert.equal(reuseDifference('', '\n\nx').add, 3)
   assert.equal(reuseDifference('x\ny\n', '').del, 2)
+})
+
+test('复用对比保留纯空行增删的换行和行数，不把有正文的行标为空行', () => {
+  for (const [before, after, kind, text, count] of [
+    ['', '\n', 'add', '\n', 1], ['\n\n', '', 'del', '\n\n', 2],
+    ['甲\n乙\n', '甲\n\n\n乙\n', 'add', '\n\n', 2], ['甲\n\n', '甲\n', 'del', '\n', 1],
+    ['', '\r\n\r\n', 'add', '\r\n\r\n', 2], ['', '甲\n\n', 'add', '甲\n\n', 0],
+  ]) {
+    const { parts } = reuseDifference(before, after)
+    const change = parts.find(part => part.kind === kind)
+    assert.equal(change.text, text)
+    assert.equal(change.blankLines, count)
+    assert.equal(parts.filter(p => p.kind !== 'add').map(p => p.text).join(''), before)
+    assert.equal(parts.filter(p => p.kind !== 'del').map(p => p.text).join(''), after)
+  }
 })
 
 test('大差异降级分页，长行、代理对和大量空行不会导致丢字或拆开代理对', () => {

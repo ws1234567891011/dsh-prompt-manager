@@ -55,6 +55,33 @@ test('上万行相同内容只占少量块；密集空行、超长全文和过�
   assert.equal(differenceBlocks('a\n'.repeat(600), 'b\n'.repeat(600)), null)
 })
 
+test('按实际换行次数保护密集文本，CRLF 只计一次；超长相同文本仍无差异', () => {
+  for (const sep of ['\n', '\r', '\r\n']) {
+    const limit = sep.repeat(30000)
+    assert.ok(differenceBlocks(limit + 'a', limit + 'b'))
+    assert.equal(differenceBlocks(limit + sep + 'a', limit + 'b'), null)
+    assert.equal(differenceBlocks(limit, limit + sep), null)
+  }
+  const mixed = '\r\r\n\n'.repeat(10000)
+  assert.equal(differenceBlocks(mixed + '\r', mixed), null)
+  const text = 'x'.repeat(1048576)
+  assert.deepEqual(differenceBlocks(text, text), [])
+  assert.equal(differenceBlocks(text, text + 'x'), null)
+})
+
+test('超长规则仅在实际增删块过大时改用分页，普通文件和可折叠上下文保留逐行对比', () => {
+  const long = 'x'.repeat(100000)
+  assert.equal(differenceBlocks(long, '', 8192), null)
+  assert.equal(differenceBlocks('', long, 8192), null)
+  assert.deepEqual(differenceBlocks(long, ''), [{ kind: 'del', text: long }])
+  assert.ok(differenceBlocks('x'.repeat(8192), 'y', 8192))
+  const repeated = 'unchanged\n'.repeat(5000)
+  const blocks = differenceBlocks(repeated + 'a', repeated + 'b', 8192)
+  assert.equal(blocks[0].folded, 4997)
+  assert.equal(version(blocks, 'add'), repeated + 'a')
+  assert.equal(version(blocks, 'del'), repeated + 'b')
+})
+
 test('对比控件均有中英文文案，变量一致', () => {
   for (const [zh, en] of Object.values(whitespaceLabels)) {
     assert.ok(zh && en)

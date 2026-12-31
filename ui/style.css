@@ -154,10 +154,14 @@
 .dpm-project-toggle[data-selected=true] .dpm-project-name { color: var(--brand); }
 .dpm-project-files { margin: 1px 0 6px 14px; padding-left: 4px; border-left: 1px solid var(--line); }
 .dpm-project-files .dpm-row { padding: 7px 6px; min-height: 34px; }
+.dpm-rule-pages { display: flex; flex: none; flex-direction: column; gap: 5px; font-size: 13px; }
+.dpm-confirm .dpm-rule-pages .dpm-line { justify-content: flex-start; }
 .dpm-rule-diffs { display: flex; flex-direction: column; gap: 16px; overflow-y: auto; min-height: 150px; flex: 1; }
-.dpm-rule-diffs section { display: flex; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
+.dpm-rule-diffs section { display: flex; flex: none; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
+.dpm-rule-diffs section + section { border-top: 1px solid var(--border); padding-top: 12px; }
+.dpm-rule-diffs h3:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .dpm-rule-diffs :is(.dpm-form,.dpm-comparison) { min-height: auto; flex: none; padding-top: 6px; }
-.dpm-root :is(.dpm-editor,.dpm-review) .dpm-rule-diffs pre { flex: none; min-height: auto; }
+.dpm-root :is(.dpm-editor,.dpm-review) .dpm-rule-diffs pre { flex: none; min-height: auto; max-height: 40vh; }
 .dpm-confirm.dpm-review[open] { display: flex; flex-direction: column; gap: 16px; width: min(740px, 94vw); max-height: 84vh; }
 .dpm-review #dpm-question { margin: 0; }
 .dpm-review > .dpm-line { flex: none; }

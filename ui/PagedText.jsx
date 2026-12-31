@@ -6,7 +6,7 @@ export function WhitespaceToggle({ show, setShow, t }) {
     {show && '✓ '}{t('diffWhitespace')}</button>
 }
 
-function PageControls({ pages, current, setPage, label, t }) {
+export function PageControls({ pages, current, setPage, label, t }) {
   const position = index => t('reusePage', { index: index + 1, total: pages.length })
   function step(by, key, arrow) {
     const next = current + by

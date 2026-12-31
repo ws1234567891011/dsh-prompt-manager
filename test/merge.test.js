@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { fileDoc, rulesDoc, payload } from '../ui/model.js'
-import { mergeDecision, planMerge, restoreMerge } from '../ui/merge.js'
+import { mergeDecision, mergeProgress, planMerge, restoreMerge } from '../ui/merge.js'
 import { createDrafts, viaEntry, readComparison, reloadComparison } from '../ui/drafts.js'
 import { fileFormat } from '../lib/format.js'
 
@@ -70,6 +70,44 @@ test('conflicts resolve per hunk; a shared insertion point and transitive overla
   const overlap = texts('1\ntwo\n3\n', 'all')
   assert.equal(overlap.conflicts.length, 1)
   assert.equal(overlap.resolve(['latest']).text, '1\ntwo\n3\n')
+})
+
+test('定位未解决的文件冲突遵循原文顺序；手动模式需要输入，但可以明确留空', () => {
+  const plan = texts('1\ntwo\n3\n', 'ONE\ntwo\nTHREE\n')
+  for (const [choices, count, first] of [
+    [{}, 2, 0], [{ 1: 'latest' }, 1, 0], [['draft'], 1, 1], [['manual', 'draft'], 1, 0],
+    [[{ text: '' }, 'manual'], 1, 1], [['latest', { text: 'custom' }], 0, -1], [[{ text: '' }, { text: '' }], 0, -1],
+  ]) {
+    assert.deepEqual(mergeProgress(plan.conflicts, choices), { count, first })
+    assert.equal(!!plan.resolve(choices), !count)
+  }
+  assert.equal(plan.resolve([{ text: '' }, { text: '' }]).text, 'two\n')
+})
+
+test('规则冲突定位不将非法选择视为已解决；无冲突时可以直接生成草稿', () => {
+  const plan = rules([{ ...a, name: 'other', text: 'other' }], [{ ...a, name: 'mine', text: 'mine' }])
+  for (const bad of [undefined, null, 'manual', 'base', { text: '' }, { text: 'injected' }]) {
+    const choices = ['latest', bad]
+    assert.deepEqual(mergeProgress(plan.conflicts, choices), { count: 1, first: 1 })
+    assert.equal(plan.resolve(choices), null)
+  }
+  const clean = texts('1\ntwo\nthree\n', 'one\ntwo\n3\n')
+  assert.deepEqual(mergeProgress(clean.conflicts, {}), { count: 0, first: -1 })
+  assert.equal(mergeDecision(clean.resolve()).label, 'mergeAccept')
+})
+
+test('暂停后恢复同一份冲突计划，定位跳过已处理项，不改动选择和手工输入', () => {
+  const shelf = createDrafts(), doc = { ...fileDoc(file, 's'), text: 'ONE\ntwo\nTHREE\n' }
+  const latest = { ...file, version: 'v2', text: '1\ntwo\n3\n' }
+  const plan = planMerge(doc, latest), choices = Object.freeze({ 0: Object.freeze({ text: '首行\n' }), 1: 'manual' })
+  shelf.track(doc); shelf.pause(doc, latest, { plan, choices })
+  const saved = shelf.paused(doc, latest).state
+  const restored = restoreMerge(doc, latest, saved)
+  assert.deepEqual(mergeProgress(restored.conflicts, saved.choices), { count: 1, first: 1 })
+  assert.equal(restored.resolve(saved.choices), null)
+  assert.equal(restored.resolve({ ...saved.choices, 1: 'draft' }).text, '首行\ntwo\nTHREE\n')
+  assert.equal(shelf.paused(doc).state.choices, choices)
+  assert.equal(shelf.get(doc), doc)
 })
 
 test('ambiguity, moves, size and edit limits fall back to whole-file manual resolution', () => {

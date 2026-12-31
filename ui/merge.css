@@ -1,4 +1,17 @@
-.dpm-merge { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; container: dpm-merge / inline-size; font-size: 13px; }
+.dpm-merge {
+  display: flex; flex-direction: column; flex: 1; min-height: 0;
+  container: dpm-merge / inline-size; font-size: 13px;
+}
+/* Scroll the comparison, not the actions. No overlay can obscure a focused control. */
+.dpm-merge-scroll {
+  flex: 1; min-height: 120px; overflow: auto; scroll-padding: 6px;
+  display: flex; flex-direction: column; gap: 12px; padding: 4px 8px 12px 4px;
+}
+.dpm-merge-scroll > * { flex: none; }
+.dpm-editor .dpm-merge-footer { flex: none; gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
+.dpm-merge-footer strong { color: var(--ink); }
+.dpm-merge-footer .dpm-button:first-child { margin-inline-end: auto; }
+.dpm-merge-item:focus, .dpm-merge summary:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
 .dpm-root .dpm-merge-item { min-width: 0; padding: 8px 12px 12px; border: 1px solid var(--line); border-radius: 12px; }
 .dpm-merge-item legend { padding-inline: 5px; overflow-wrap: anywhere; font-weight: 550; }
 .dpm-merge-columns { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
@@ -12,5 +25,7 @@
 .dpm-merge summary { padding-block: 6px; color: var(--brand); cursor: pointer; }
 @container dpm-merge (max-width: 480px) {
   .dpm-merge-columns { grid-template-columns: minmax(0, 1fr); }
-  .dpm-merge .dpm-flex { flex-basis: 100%; }
+  .dpm-merge-footer .dpm-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dpm-merge-footer .dpm-button:first-child { margin: 0; }
+  .dpm-merge-footer .dpm-button:last-child { grid-column: 1/-1; }
 }

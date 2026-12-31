@@ -8,9 +8,10 @@
   --line: var(--dsw-alias-border-l2);
   --brand: var(--dsw-alias-brand-primary);
   --accent: color-mix(in srgb, var(--brand) 10%, transparent);
-  --green: var(--dsw-alias-state-success-primary);
-  --red: var(--dsw-alias-state-error-primary);
-  --warn: var(--dsw-alias-state-warn-primary);
+  /* Keep the original state tints, but pull small text toward the host's text color. */
+  --green: color-mix(in srgb, var(--dsw-alias-state-success-primary) 48%, var(--ink));
+  --red: color-mix(in srgb, var(--dsw-alias-state-error-primary) 58%, var(--ink));
+  --warn: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 48%, var(--ink));
   --mono: var(--dsh-font-family-code, ui-monospace, monospace);
   container: prompt-page / inline-size;
   height: 100%; width: 100%; min-width: 0; min-height: 0;
@@ -37,7 +38,7 @@
 .dpm-line, .dpm-message { flex-wrap: wrap; }
 .dpm-flex { flex: 1; }
 .dpm-head { min-height: 38px; padding-inline-start: var(--dsh-frame-leading-clearance, 0px); }
-.dpm-dirty { font-size: 12px; color: var(--warn); }
+.dpm-dirty { font-size: 12px; font-weight: 550; color: var(--warn); }
 .dpm-root .dpm-button {
   justify-content: center; min-height: 32px; padding: 5px 12px; gap: 6px;
   border: 1px solid var(--line); border-radius: 9px; font-size: 13px; font-weight: 500;
@@ -46,11 +47,12 @@
 .dpm-root .dpm-button[aria-label] { width: 32px; padding-inline: 0; }
 .dpm-root .dpm-button.primary, .dpm-root .dpm-button.danger { color: var(--paper); background: var(--brand); border-color: transparent; }
 .dpm-root .dpm-button.danger { background: var(--red); }
+.dpm-root .dpm-button:is(.primary,.danger):focus-visible { outline-color: currentColor; outline-offset: -4px; }
 .dpm-root .dpm-button.back { display: none; }
 .dpm-root .dpm-message { font-size: 13px; padding: 9px 12px; border-radius: 10px; background: var(--accent); overflow-wrap: anywhere; }
-.dpm-root .dpm-message.ok { color: var(--green); background: color-mix(in srgb, var(--green) 9%, transparent); }
-.dpm-root .dpm-message.error { color: var(--red); background: color-mix(in srgb, var(--red) 9%, transparent); }
-.dpm-root .dpm-message.warn { background: color-mix(in srgb, var(--warn) 11%, transparent); }
+.dpm-root .dpm-message.ok { color: var(--green); background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 9%, transparent); }
+.dpm-root .dpm-message.error { color: var(--red); background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, transparent); }
+.dpm-root .dpm-message.warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 11%, transparent); }
 .dpm-loading { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
 .dpm-loading progress { flex: 1; height: 4px; accent-color: var(--brand); }
 .dpm-root .dpm-work {
@@ -115,9 +117,9 @@
 .dpm-diff > span > span { min-width: 0; min-height: 1.75em; padding: 0 8px; }
 .dpm-diff b { flex: none; text-align: center; width: 26px; user-select: none; }
 .dpm-diff em { font-size: 11px; color: var(--muted); }
-.dpm-diff .del { background: color-mix(in srgb, var(--red) 10%, transparent); }
+.dpm-diff .del { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); }
 .dpm-diff .del b { color: var(--red); }
-.dpm-diff .add { background: color-mix(in srgb, var(--green) 10%, transparent); }
+.dpm-diff .add { background: color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent); }
 .dpm-diff .add b { color: var(--green); }
 .dpm-editor footer { display: flex; flex-direction: column; gap: 12px; }
 .dpm-actions, .dpm-confirm .dpm-line { justify-content: flex-end; }
@@ -141,6 +143,8 @@
   font-size: 13px; width: 100%; border-radius: 9px; padding: 8px; text-align: left;
 }
 .dpm-project-toggle svg { color: var(--muted); }
+.dpm-root .dpm-project-toggle[disabled] { opacity: 1; }
+.dpm-project-toggle[disabled] > svg { visibility: hidden; }
 .dpm-project-heading { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .dpm-project-name, .dpm-project-path { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dpm-project-name { font-weight: 550; }

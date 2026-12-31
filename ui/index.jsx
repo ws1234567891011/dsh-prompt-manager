@@ -367,9 +367,24 @@ function Page({ t, useSessions, call, memory }) {
   const submit = saveLabel ? save : check
   const message = notice ? t(notice) : saveLabel && inEditor && !busy && !error && !requestError &&
     t('reviewReady', { action: t(saveLabel) })
-  const title = isRule ? t('rules') : doc?.file.name
   const shared = React.useMemo(() => sharedBy(listing, doc?.file), [listing, doc?.file])
   const showProposal = listing?.suggestion && listing.suggestion.token !== doc?.proposal
+  const header = doc && <>
+    <div className="dpm-line dpm-meta">
+      <h2>{isRule ? t('rules') : doc.file.name}</h2><small>{isRule ? t('scope') : doc.file.workspaceTitle || t(doc.file.scope)}</small>
+      {isRule && <small className="dpm-stats">{t('active', { count: enabled, total: doc.rules.length })}</small>}
+    </div>
+    {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
+    {shared.length > 1 && <details className="dpm-shared"><summary>{t('sharedFile', { count: shared.length })}</summary>
+      {shared.map(group => <p key={group.key}>{group.title} · {group.path}</p>)}</details>}
+    {doc.file?.scope === 'project' && !doc.file.workspaceId && <p className="dpm-hint">{t('sessionBound')}</p>}
+    {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
+  </>
+  function cancelMerge() {
+    const cancel = () => { shelf.finish(doc); show(doc); setError(isRule ? 'STALE_RULES' : 'STALE_VERSION') }
+    if (shelf.paused(doc)) confirm(t('mergeCancelQuestion'), t('mergeDrop'), cancel)
+    else cancel()
+  }
 
   return <div className="dpm-root" aria-busy={!!busy} onKeyDown={event => reviewShortcut(event,
     question || latest || conflict || busy || !doc || mode === 'reuse' || !editor.current?.contains(event.target), check)}>
@@ -408,21 +423,16 @@ function Page({ t, useSessions, call, memory }) {
           onHit={(hit, query, caseSensitive) => selectFile(hit, { query, caseSensitive })}/>
         <article className="dpm-editor" ref={editor} onSelect={e => shelf.remember(doc, e.target)}
           onScrollCapture={e => shelf.remember(doc, e.target)}>
-          <div className="dpm-line dpm-meta">
-            <h2>{title}</h2><small>{isRule ? t('scope') : doc.file.workspaceTitle || t(doc.file.scope)}</small>
-            {isRule && <small className="dpm-stats">{t('active', { count: enabled, total: doc.rules.length })}</small>}
-          </div>
-          {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
-          {shared.length > 1 && <details className="dpm-shared"><summary>{t('sharedFile', { count: shared.length })}</summary>
-            {shared.map(group => <p key={group.key}>{group.title} · {group.path}</p>)}</details>}
-          {doc.file?.scope === 'project' && !doc.file.workspaceId && <p className="dpm-hint">{t('sessionBound')}</p>}
-          {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
+          {!latest && header}
           {!latest && mode !== 'reuse' && <Insights {...{ t, doc, select }}/>}
           {!latest && <div className="dpm-tabs">
             {(isRule ? ['edit', 'diff', 'preview'] : doc.editing && !conflict && !issue ? ['edit', 'diff', 'reuse'] : ['edit', 'diff']).map(tab =>
               <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}
           </div>}
-          {latest ? <Merge {...{ doc, latest, t, shelf, blockAdopt }} onAccept={acceptLatest}/>
+          {latest ? <Merge {...{ doc, latest, t, shelf, blockAdopt, header }} onAccept={acceptLatest}>
+              <Button disabled={!!issue} onClick={() => acceptLatest()}>{t('useLatest')}</Button>
+              <Button onClick={cancelMerge}>{t('mergeCancel')}</Button>
+            </Merge>
             : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update, busy, conflict }} onClose={() => {
               returnToText.current = true; setMode('edit')
             }}/>
@@ -430,24 +440,15 @@ function Page({ t, useSessions, call, memory }) {
             : mode === 'preview' ? <PromptPreview key={doc.revision} t={t} rules={doc.rules}/>
             : isRule ? <RuleEditor {...{ t, doc, update, add, confirm, invalid }}/>
             : <FileEditor {...{ t, doc, update, invalid }}/>}
-          {mode !== 'reuse' && <footer>
+          {!latest && mode !== 'reuse' && <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}
-            {!latest && <p>{t(isRule ? 'rulesNote' : remoteFile ? 'remoteFile' : sessionId === null ? 'defaultPolicyNote' : 'fileNote')}</p>}
+            <p>{t(isRule ? 'rulesNote' : remoteFile ? 'remoteFile' : sessionId === null ? 'defaultPolicyNote' : 'fileNote')}</p>
             <div className="dpm-line dpm-actions">
-              {latest ? <>
-                <Button disabled={!!issue} onClick={() => acceptLatest()}>{t('useLatest')}</Button>
-                <Button onClick={() => {
-                  const cancel = () => { shelf.finish(doc); show(doc); setError(isRule ? 'STALE_RULES' : 'STALE_VERSION') }
-                  if (shelf.paused(doc)) confirm(t('mergeCancelQuestion'), t('mergeDrop'), cancel)
-                  else cancel()
-                }}>{t('cancel')}</Button>
-              </> : <>
-                {dirty && <Button onClick={discard}>{t('discard')}</Button>}
-                <Button variant="primary" title={t('reviewShortcut')} aria-keyshortcuts={submit === check ? 'Control+s Meta+s' : undefined}
-                  disabled={!dirty || !!issue || conflict} onClick={submit}>
-                  {t(saveLabel ?? 'check')}
-                </Button>
-              </>}
+              {dirty && <Button onClick={discard}>{t('discard')}</Button>}
+              <Button variant="primary" title={t('reviewShortcut')} aria-keyshortcuts={submit === check ? 'Control+s Meta+s' : undefined}
+                disabled={!dirty || !!issue || conflict} onClick={submit}>
+                {t(saveLabel ?? 'check')}
+              </Button>
             </div>
           </footer>}
         </article>

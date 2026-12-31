@@ -16,11 +16,13 @@ export const mergeLabels = {
   mergeLocked: ['请先完成或取消合并，再新增、复制或批量修改规则。', 'Finish or cancel the merge before adding, duplicating or bulk editing rules.'],
   mergeReload: ['重新读取成功后，将放弃这份草稿和本次合并选择。继续？', 'Discard this draft and its merge choices after successfully reloading the saved version?'],
   mergeCancelQuestion: ['放弃本次合并选择和手动编辑？原草稿会保留。', 'Discard merge choices and manual edits? The original draft will be kept.'],
+  mergeCancel: ['取消合并', 'Cancel merge'],
   mergeDrop: ['放弃合并', 'Discard merge'],
   mergeBase: ['原始版本', 'Original'], mergeDraft: ['我的草稿', 'My draft'],
   mergeAccept: ['生成合并草稿', 'Create merged draft'], mergeResult: ['合并结果预览', 'Preview merged draft'],
   mergeHint: ['只生成草稿，不会写入。请继续编辑并检查后再保存。', 'Creates a draft only. Edit and review it before saving.'],
   mergePending: ['还有 {count} 处冲突，请逐项选择。', 'Choose how to resolve each conflict ({count} left).'],
+  mergeLocate: ['定位第 {index} 处', 'Go to conflict {index}'],
   mergeReady: ['没有未解决的冲突', 'No unresolved conflicts'], mergeBlank: ['（空）', '(empty)'],
   mergeAbsent: ['（不存在）', '(absent)'], mergeEnabled: ['启用状态', 'Enabled state'],
   mergeRemove: ['删除与修改冲突', 'Deletion vs. change'], mergeOrder: ['规则顺序（保留双方新增的规则）', 'Rule order (keeps additions from both sides)'],
@@ -37,6 +39,21 @@ export function mergeDecision(merged, blockAdopt = false) {
   if (!merged) return null
   return changed(merged) ? { label: 'mergeAccept', hint: 'mergeHint' }
     : { label: 'mergeAdopt', hint: blockAdopt ? 'mergeBlocked' : 'mergeSame', question: 'mergeAdoptQuestion' }
+}
+
+// Selecting manual mode is not a resolution. An intentional empty edit is.
+function resolved(conflict, choice) {
+  return choice === 'latest' || choice === 'draft' || (conflict.editable && typeof choice?.text === 'string')
+}
+
+export function mergeProgress(conflicts, choices) {
+  let count = 0, first = -1
+  conflicts.forEach((conflict, i) => {
+    if (resolved(conflict, choices[i])) return
+    if (!count) first = i
+    count++
+  })
+  return { count, first }
 }
 
 const fields = ['name', 'text', 'enabled']
@@ -183,7 +200,7 @@ export function planMerge(doc, latest) {
   }
   const build = (doc.kind === 'file' ? mergeFile : mergeRules)(doc, latest, ask)
   return { conflicts, resolve(choices = []) {
-    if (conflicts.some((c, i) => !['latest', 'draft'].includes(choices[i]) && !(c.editable && typeof choices[i]?.text === 'string'))) return null
+    if (conflicts.some((c, i) => !resolved(c, choices[i]))) return null
     return build(choices)
   } }
 }

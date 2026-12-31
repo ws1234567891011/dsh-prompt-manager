@@ -10,8 +10,9 @@ import { fileFormat } from '../lib/format.js'
 import { fileInsights } from '../ui/insights.js'
 import { fileDoc, payload, updateFileStatus } from '../ui/model.js'
 import { createDrafts, openEntry } from '../ui/drafts.js'
+import { createFindRunner, findProjects, locateHit, searchScope } from '../ui/find.js'
 import { checkedListing, validFileSnapshot } from '../ui/snapshots.js'
-import { applyGroups, beginGroups, projectIndex } from '../ui/project-state.js'
+import { applyGroups, beginGroups, invalidateProjects, projectIndex } from '../ui/project-state.js'
 import { acceptPreview, checkedAction, reviewStamp } from '../ui/review.js'
 import { commitDraft } from '../ui/save.js'
 import { reuseChange, reusePlan } from '../ui/reuse.js'
@@ -377,16 +378,21 @@ test('DSH 0.4 从默认环境读取主目录，索引、批量、读写和检索
   assert.equal(state.guards.length, 1)
 })
 
+function ownerCall(service) {
+  const rpc = rpcHandler(createManager({ global: { get: () => ({ revision: 0, rules: [] }) } }, service))
+  return async (name, input) => {
+    const result = await rpc(name, input, undefined, { principal: { kind: 'owner' } })
+    const reply = JSON.parse(JSON.stringify(result))
+    if (!reply.ok) throw reply.error
+    return reply.value
+  }
+}
+
 test('通过所有者接口加载共享文件，预览前后失联保留草稿，重试后重新检查并只写一次', async t => {
   const { service, state, paths, repo } = await environmentFixture(t)
   const path = join(repo, 'AGENTS.md')
   await writeFile(path, '\uFEFF初稿\r\n下一行\n')
-  const rpc = rpcHandler(createManager({ global: { get: () => ({ revision: 0, rules: [] }) } }, service))
-  const call = async (name, input) => {
-    const reply = await rpc(name, input, undefined, { principal: { kind: 'owner' } })
-    assert.ok(reply.ok, reply.error?.code)
-    return JSON.parse(JSON.stringify(reply.value))
-  }
+  const call = ownerCall(service)
   const local = checkedListing(await call('list', { sessionId: 's' }))
   let listing = { ...local, workspaces: projectIndex((await call('projectIndex', {})).workspaces, 1) }
   async function probe(workspaceIds, retry = false) {
@@ -429,6 +435,107 @@ test('通过所有者接口加载共享文件，预览前后失联保留草稿�
     assert.ok(!('text' in entry) && !('version' in entry))
   }
 })
+
+async function searchFixture(t) {
+  const local = await environmentFixture(t)
+  const { ctx, service, repo, cwd } = local
+  const shared = join(repo, 'AGENTS.md'), child = join(cwd, 'AGENTS.md')
+  // Four shared candidates fill the first page. The nested file must wait for the next RPC.
+  await writeFile(shared, '\uFEFF前言\r\n🔎Test\r\n')
+  await writeFile(join(repo, 'CLAUDE.md'), Buffer.from([0xff]))
+  await writeFile(join(repo, 'AGENTS.local.md'), '')
+  await writeFile(join(repo, 'CLAUDE.local.md'), '其他内容')
+  await writeFile(child, '子目录 TEST')
+  const reads = []
+  ctx.fs.readBytes = async (target, signal, budget) => {
+    reads.push(target.displayPath)
+    const bytes = await readFile(target.displayPath, { signal })
+    if (budget !== MiB) assert.equal(budget, bytes.length)
+    return bytes
+  }
+  const call = ownerCall(service)
+  const index = projectIndex((await call('projectIndex', {})).workspaces, 1)
+  const request = { workspaceIds: ['root', 's'] }
+  const waiting = beginGroups({ workspaces: index }, request)
+  const listing = applyGroups(waiting, (await call('projectBatch', request)).workspaces, request)
+  const projects = findProjects(listing)
+  const checked = new Map(request.workspaceIds.map(id => [id, projects.get(id).path]))
+  const { workspaceIds, status } = searchScope(listing, projects, checked)
+  assert.equal(status, null)
+  const input = { workspaceIds, scopeKeys: workspaceIds.map(id => projects.get(id).scopeKey), query: 'test', caseSensitive: false }
+  return { ...local, shared, child, reads, call, listing, projects, checked, input }
+}
+
+test('所有者检索跨页去重，打开共享命中时沿用另一项目的草稿并按草稿正文重新定位', async t => {
+  const { shared, child, call, projects, input, state } = await searchFixture(t)
+  const entry = id => projects.get(id).files.find(file => file.path === shared)
+  const shelf = createDrafts()
+  const { next: original } = await openEntry(shelf, entry('s'), 's', call)
+  const prefix = '草稿新增一行\n前言\n🔎'
+  const draft = { ...original, text: prefix + 'Test\n' }
+  assert.ok(shelf.track(draft))
+
+  const states = []
+  await createFindRunner().run(call, input, result => states.push(result))
+  assert.deepEqual(states.map(item => item.running), [true, true, false])
+  const result = states.at(-1)
+  assert.equal(result.stats.duplicates, 4)
+  assert.equal(result.stats.files, 5)
+  assert.deepEqual(result.skipped.map(item => item.reason), ['INVALID_TEXT'])
+  assert.deepEqual(result.hits.map(hit => [hit.path, hit.workspaceId]), [[shared, 'root'], [child, 's']])
+  const [hit] = result.hits
+  assert.equal(hit.id, entry('root').id)
+  assert.notEqual(hit.id, draft.file.id)
+  assert.equal(hit.version, draft.file.version)
+  assert.deepEqual([hit.line, hit.column], [2, 3])
+
+  const { next, value, issue } = await openEntry(shelf, hit, 's', call)
+  assert.equal(issue, null)
+  assert.equal(value.text, '前言\n🔎Test\n')
+  assert.equal(next.text, draft.text)
+  assert.equal(next.file.id, hit.id)
+  assert.equal(next.file.workspaceId, 'root')
+  assert.ok(shelf.track(next))
+  assert.equal(shelf.entries.size, 1)
+  assert.equal(shelf.get(draft), next)
+  assert.deepEqual(locateHit(hit, next.text, input.query, input.caseSensitive, false),
+    { start: prefix.length, end: prefix.length + input.query.length })
+
+  await writeFile(shared, '外部版本')
+  const stale = await openEntry(shelf, hit, 's', call)
+  assert.equal(stale.issue, 'STALE_VERSION')
+  assert.equal(stale.next.text, draft.text)
+  assert.equal(stale.next.file.version, hit.version)
+  assert.notEqual(stale.value.version, hit.version)
+  await assert.rejects(call('previewProjectFile', payload(stale.next)), { code: 'STALE_VERSION' })
+  assert.equal(state.guards.length, 0)
+})
+
+for (const removed of [true, false]) {
+  test(`所有者检索翻页前首项目${removed ? '被移除' : '暂时失联'}，清空旧命中和跳过项且不误伤共享项目`, async t => {
+    const { shared, child, reads, call, listing, projects, checked, input, registry, paths } = await searchFixture(t)
+    const states = []
+    await createFindRunner().run(call, input, result => {
+      states.push(result)
+      if (result.running && result.stats) {
+        if (removed) registry.delete('root')
+        else paths.delete('env-root')
+      }
+    })
+    assert.equal(states.length, 3)
+    const [, first, failure] = states
+    assert.deepEqual(first.hits.map(hit => hit.path), [shared])
+    assert.equal(first.skipped.length, 1)
+    assert.equal(reads.includes(child), false)
+    assert.deepEqual(failure, removed ? { error: 'findScopeChanged', changedWorkspaceIds: ['root'] }
+      : { error: 'findScopeUnavailable', unavailableWorkspaceIds: ['root'] })
+    const updated = invalidateProjects(listing, projects, failure)
+    const remaining = findProjects(updated)
+    assert.equal(remaining.get('s'), projects.get('s'))
+    assert.deepEqual(searchScope(updated, remaining, checked), { workspaceIds: removed ? ['s'] : [], status: failure.error })
+    await assert.rejects(openEntry(createDrafts(), first.hits[0], 's', call), { code: 'INVALID_FILE' })
+  })
+}
 
 test('初次索引后，重试和检索只查询给定登记 ID，既不遍历也不复用过时的主目录', async t => {
   const { service, ctx, paths, repo } = await environmentFixture(t)

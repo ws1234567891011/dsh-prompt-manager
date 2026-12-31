@@ -1,5 +1,6 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { createFindRunner, findPattern, findProjects, groupHits, scopeResult, scopeUnavailable, searchScope, validFindQuery } from './find.js'
+import { SEARCH_LIMITS } from '../lib/shared.js'
+import { createFindRunner, findProjects, groupHits, scopeResult, scopeUnavailable, searchScope, searchSummary, validFindQuery } from './find.js'
 import style from './find.css'
 
 const batch = 40
@@ -31,9 +32,10 @@ function Scope({ t, projects, checked, change, scope, running }) {
         const path = item.path || checked.get(item.workspaceId)
         const unavailable = scopeUnavailable(item)
         return <label key={item.workspaceId} title={path}>
-          <input type="checkbox" disabled={running || (!selected && (unavailable || checked.size >= 2048))}
+          <input type="checkbox" disabled={running || (!selected && (unavailable || checked.size >= SEARCH_LIMITS.projects))}
             checked={selected} onChange={() => toggle(item)}/>
-          <span className="dpm-name">{item.title || path || item.workspaceId}{unavailable && ` · ${t('unavailable')}`}</span>
+          <span className="dpm-name">{item.title || path || item.workspaceId}</span>
+          {unavailable && <small className="unavailable">{t('unavailable')}</small>}
           <span className="dpm-project-path" dir="rtl"><bdi dir="ltr">{path}</bdi></span>
         </label>
       })}
@@ -41,22 +43,18 @@ function Scope({ t, projects, checked, change, scope, running }) {
       {visible.length > count && <button type="button" onClick={() => setCount(count + batch)}>
         {t('findMore', { count: visible.length - count })}</button>}
     </div>
-    {checked.size >= 2048 && <p>{t('findMax')}</p>}
+    {checked.size >= SEARCH_LIMITS.projects && <p>{t('findMax')}</p>}
     {checked.size > 0 && <button type="button" disabled={running} onClick={() => change(new Map())}>{t('findClear')}</button>}
   </details>
 }
 
-function Snippet({ hit, query, caseSensitive }) {
-  const pattern = findPattern(query, caseSensitive)
-  // A clipped left margin can start with a synthetic ellipsis, not part of the match.
-  if (hit.column > 49 && hit.snippet.startsWith('…')) pattern.lastIndex = 1
-  const match = pattern.exec(hit.snippet)
-  if (!match) return hit.snippet
-  return <>{hit.snippet.slice(0, match.index)}<mark>{match[0]}</mark>{hit.snippet.slice(pattern.lastIndex)}</>
+function Snippet({ hit: { snippet, range: { start, end } } }) {
+  return <>{snippet.slice(0, start)}<mark>{snippet.slice(start, end)}</mark>{snippet.slice(end)}</>
 }
 
-function Results({ t, result, projects, query, caseSensitive, onHit }) {
+function Results({ t, result, projects, query, caseSensitive, onHit, currentHit }) {
   const { stats, running, limit, hits, skipped } = result
+  const summary = useMemo(() => searchSummary(result), [result])
   const groups = useMemo(() => groupHits(hits ?? []), [hits])
   const measuring = stats && stats.projects < stats.totalProjects
   return <>
@@ -64,11 +62,12 @@ function Results({ t, result, projects, query, caseSensitive, onHit }) {
       {running && <div className="dpm-loading">{t('findSearching')}
         <progress aria-label={t('findSearching')} value={measuring ? stats.projects : undefined} max={stats?.totalProjects}/>
       </div>}
-      {stats && <p>{t('findStats', { projects: stats.projects, total: stats.totalProjects, files: stats.files, hits: stats.hits })}</p>}
+      {stats && <p>{t(summary.label, { projects: stats.projects, total: stats.totalProjects, files: summary.files, hits: stats.hits })}</p>}
       {stats?.duplicates > 0 && <p>{t('findDuplicates', { count: stats.duplicates })}</p>}
       {limit && <p className="dpm-find-warning">{t(limits[limit])}</p>}
       {result.note && <p>{t(result.note)}</p>}
-      {stats && !running && !groups.size && <p>{t('findNone')}</p>}
+      {summary.empty && <p>{t(summary.empty)}</p>}
+      {summary.partial && !limit && <p className="dpm-find-warning">{t('findPartial')}</p>}
     </div>
     {result.error && <p role="alert" className="dpm-red">{t(result.error)}</p>}
     {skipped?.length > 0 && <details>
@@ -87,9 +86,9 @@ function Results({ t, result, projects, query, caseSensitive, onHit }) {
           {files.map(({ path, lines }) => <div className="dpm-find-file" key={path}>
             <bdi dir="ltr">{path}</bdi>
             {[...lines.values()].map(hit => <button type="button" key={hit.line} className="dpm-row"
-              onClick={() => onHit(hit, query, caseSensitive)}>
+              aria-current={hit === currentHit ? 'true' : undefined} onClick={() => onHit(hit, query, caseSensitive)}>
               <small>{t('findPosition', { line: hit.line, column: hit.column })}</small>
-              <span dir="auto"><Snippet {...{ hit, query, caseSensitive }}/></span>
+              <span dir="auto"><Snippet hit={hit}/></span>
             </button>)}
           </div>)}
         </details>
@@ -98,7 +97,7 @@ function Results({ t, result, projects, query, caseSensitive, onHit }) {
   </>
 }
 
-export function ProjectSearch({ t, listing, call, onHit, onScopeChange }) {
+export function ProjectSearch({ t, listing, call, onHit, onScopeChange, currentHit }) {
   const runner = useMemo(createFindRunner, [])
   const scope = useRef(null)
   const [checked, setChecked] = useState(() => new Map())
@@ -133,7 +132,8 @@ export function ProjectSearch({ t, listing, call, onHit, onScopeChange }) {
       if (next.changedWorkspaceIds || next.unavailableWorkspaceIds) onScopeChange(projects, next)
     })
   }
-  function cancel() {
+  function cancel(event) {
+    event.preventDefault()
     runner.cancel(); setResult({ note: 'findStopped' })
   }
   return <section className="dpm-group dpm-find" onKeyDown={event => {
@@ -148,20 +148,22 @@ export function ProjectSearch({ t, listing, call, onHit, onScopeChange }) {
       <form role="search" aria-label={t('findTitle')} onSubmit={search}>
         <div className="dpm-search">
           <input type="search" placeholder={t('findQuery')} aria-label={t('findQuery')} value={query}
-            autoComplete="off" spellCheck={false} disabled={running} aria-invalid={!!query && !valid}
+            autoComplete="off" spellCheck={false} readOnly={running} aria-invalid={!!query && !valid}
+            aria-describedby={query && !valid ? 'dpm-find-invalid' : query || checked.size ? 'dpm-find-hint' : undefined}
             onChange={event => { setQuery(event.target.value); setResult({}) }}/>
         </div>
-        {query && !valid && <p className="dpm-red">{t('findInvalid')}</p>}
+        {query && !valid && <p id="dpm-find-invalid" className="dpm-red">{t('findInvalid')}</p>}
         <div className="dpm-project-options">
           <label><input type="checkbox" checked={caseSensitive} disabled={running}
             onChange={event => { setCaseSensitive(event.target.checked); setResult({}) }}/>{t('findCase')}</label>
-          {running ? <button type="button" key="stop" onClick={cancel}>{t('cancel')}</button>
-            : <button type="submit" key="run" disabled={!ready}>{t('findStart')}</button>}
+          <button type={running ? 'button' : 'submit'} onClick={running ? cancel : undefined} disabled={!running && !ready}>
+            {t(running ? 'cancel' : 'findStart')}</button>
         </div>
       </form>
-      {(query || checked.size > 0) && <p className="dpm-find-hint">{t('findHint')}</p>}
+      {(query || checked.size > 0) && <p id="dpm-find-hint" className="dpm-find-hint">
+        {valid && !checked.size && <strong>{t('findNeedProjects')} </strong>}{t('findHint')}</p>}
       {status === 'findScopeUnavailable' && <p role="alert" className="dpm-red">{t(status)}</p>}
-      <Results {...{ t, result, projects, query, caseSensitive, onHit }}/>
+      <Results {...{ t, result, projects, query, caseSensitive, onHit, currentHit }}/>
     </>}
   </section>
 }

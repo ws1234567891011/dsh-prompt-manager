@@ -54,6 +54,7 @@ function Page({ t, useSessions, call, memory }) {
   const returnToText = useRef(false)
   const [validation, setValidation] = useState(null)
   const jump = useRef(null)
+  const [currentHit, setCurrentHit] = useState(null)
   const shelf = memory.shelf
   const dirty = changed(doc)
   const isRule = doc?.kind === 'rules'
@@ -83,8 +84,10 @@ function Page({ t, useSessions, call, memory }) {
   useLayoutEffect(() => {
     if (busy || inEditor || !returning.current) return
     returning.current = false
-    focusFirst(editor.current?.parentElement?.querySelector('.dpm-library'), listTargets(doc?.kind))
-  }, [busy, inEditor, doc?.kind])
+    const targets = listTargets(doc?.kind)
+    if (currentHit) targets.unshift('.dpm-find-results [aria-current=true]', '.dpm-find form input[type=search]')
+    focusFirst(editor.current?.parentElement?.querySelector('.dpm-library'), targets)
+  }, [busy, inEditor, doc?.kind, currentHit])
   useLayoutEffect(() => {
     const area = editor.current?.querySelector('#dpm-text')
     const pos = shelf.positions.get(cursor)
@@ -106,10 +109,19 @@ function Page({ t, useSessions, call, memory }) {
     jump.current = null
     const area = editor.current?.querySelector('#dpm-text')
     if (doc !== target || !area || mode !== 'edit') return
-    area.focus()
+    if (start == null) {
+      // A previous cursor position is useful, but a previous selection is not
+      // evidence of a match when the saved file and the draft disagree.
+      area.setSelectionRange(area.selectionStart, area.selectionStart)
+      shelf.remember(doc, area)
+      return
+    }
     area.setSelectionRange(start, end)
-    const line = area.value.slice(0, start).match(/\n/g)?.length ?? 0
-    area.scrollTop = Math.max(0, line * parseFloat(getComputedStyle(area).lineHeight) - area.clientHeight / 3)
+    area.focus()
+    // Let the browser reveal the selection before refining its position. Logical
+    // newline counts cannot predict soft wrapping, especially on a narrow screen.
+    const rect = area.createValueRange?.(start, end).getClientRects()[0]
+    if (rect) area.scrollTop += rect.top - area.getBoundingClientRect().top - area.clientHeight / 3
     shelf.remember(doc, area)
   }, [busy, doc, mode, shelf])
 
@@ -132,6 +144,7 @@ function Page({ t, useSessions, call, memory }) {
 
   function show(next, tab = 'edit', focus = true) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
+    if (!next.file || next.file.id !== currentHit?.id) setCurrentHit(null)
     const paused = shelf.paused(next)
     setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null); setValidation(null)
     setLatest(paused?.latest ?? null); setError(null); setRequestError(null); setNotice(null)
@@ -179,6 +192,7 @@ function Page({ t, useSessions, call, memory }) {
 
   useLayoutEffect(() => {
     setQuestion(null); setListing(null); setDoc(null); returning.current = false
+    setCurrentHit(null); jump.current = null
     setChecked(null); setLatest(null); setError(null); setRequestError(null); setNotice(null)
     if (sessionId === undefined) setBusy('switchingSession')
     else void load()
@@ -217,6 +231,7 @@ function Page({ t, useSessions, call, memory }) {
   }
   function resume(draft) {
     if (draft.kind === 'rules') return select(draft.selected)
+    setCurrentHit(null)
     show(draft)
     if (draft.file.workspaceId || !targetIssue(draft, listing, sessionId)) verifyFile(draft)
   }
@@ -231,7 +246,7 @@ function Page({ t, useSessions, call, memory }) {
       setChecked(null); setNotice(null); setRequestError({ file, code: file.reason || 'IO_ERROR' }); return
     }
     if (!search && canResumeEntry(doc, file, requestError)) {
-      setChecked(null); setMode('edit'); setInEditor(true); return
+      setCurrentHit(null); setChecked(null); setMode('edit'); setInEditor(true); return
     }
     openFile(file, search, true, !!requestError?.refresh && requestError.file?.id === file.id)
   }
@@ -241,12 +256,18 @@ function Page({ t, useSessions, call, memory }) {
       setListing(current => updateFileStatus(current, value))
       if (refresh && !stale && keepReuse(mode, doc, next) && !shelf.get(next)) return
       if (!show(next, 'edit', focus)) return
+      setCurrentHit(search ? file : null)
       if (stale) setError(stale)
       if (!search) return
       if (shelf.paused(next)) { setNotice('mergeHit'); return }
       const moved = file.version !== value.version || next.text !== value.text
       const pos = locateHit(file, next.text, search.query, search.caseSensitive, !moved)
-      if (!pos) { if (!stale) setError('hitGone'); return }
+      if (!pos) {
+        jump.current = { target: next }
+        if (stale) setNotice('hitGone')
+        else setError('hitGone')
+        return
+      }
       jump.current = { target: next, ...pos }
       if (moved) setNotice('hitMoved')
     }, 'loading', code => setRequestError({ file, search, code, refresh }))
@@ -410,7 +431,7 @@ function Page({ t, useSessions, call, memory }) {
       {(error || externalChange) && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{t(error || 'STALE_VERSION')}
         {conflict && !issue && !latest && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
       </div>}
-      {message && <div role="status" className="dpm-message ok">{message}</div>}
+      {message && <div role="status" className={notice === 'hitGone' ? 'dpm-message warn' : 'dpm-message ok'}>{message}</div>}
       {issue && <div role="alert" className="dpm-message warn">{t(issue)}</div>}
       {showProposal && <div className="dpm-message">{t('proposal')}
         <Button onClick={reviewSuggestion} disabled={!!busy}>{t('viewProposal')}</Button>
@@ -418,7 +439,7 @@ function Page({ t, useSessions, call, memory }) {
       </div>}
       {listing && doc && <fieldset disabled={!!busy} className="dpm-work" data-editor={inEditor}>
         <Library {...{ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, resume, retryProject, call }} drafts={shelf.entries}
-          isMerging={draft => draft === doc ? !!latest : !!shelf.paused(draft)}
+          currentHit={currentHit} isMerging={draft => draft === doc ? !!latest : !!shelf.paused(draft)}
           onScopeChange={(searched, result) => setListing(current => invalidateProjects(current, searched, result))}
           onHit={(hit, query, caseSensitive) => selectFile(hit, { query, caseSensitive })}/>
         <article className="dpm-editor" ref={editor} onSelect={e => shelf.remember(doc, e.target)}

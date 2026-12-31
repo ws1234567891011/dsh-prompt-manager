@@ -107,7 +107,7 @@ function Projects({ t, listing, selected, selectFile, retryProject, drafts }) {
   </section>
 }
 
-export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, drafts, isMerging, resume, retryProject, call, onHit, onScopeChange }) {
+export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, mergingRules, editRules, drafts, isMerging, resume, retryProject, call, onHit, onScopeChange, currentHit }) {
   return <nav className="dpm-library" aria-label={t('title')}>
     {!!drafts.size && <section className="dpm-group">
       <h3>{t('dirty')}<span>{drafts.size} / {MAX_DRAFTS}</span></h3>
@@ -122,7 +122,7 @@ export function Library({ t, listing, doc, select, selectFile, add, ruleDraft, m
     <section className="dpm-group"><h3>{t('global')}</h3>
       <FileRows t={t} files={listing.files.filter(file => file.scope === 'global')} selected={doc.file?.id} selectFile={selectFile}/>
     </section>
-    <ProjectSearch {...{ t, listing, call, onHit, onScopeChange }}/>
+    <ProjectSearch {...{ t, listing, call, onHit, onScopeChange, currentHit }}/>
     <Projects {...{ t, listing, selectFile, drafts, retryProject }} selected={doc.file?.id}/>
   </nav>
 }

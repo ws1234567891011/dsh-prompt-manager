@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict'
 import { setImmediate } from 'node:timers/promises'
 import test from 'node:test'
+import { fileFormat } from '../lib/format.js'
 import { searchEndpoints } from '../lib/search.js'
+import { searchPages } from '../ui/search-pages.js'
 
 const invalid = { code: 'INVALID_REQUEST' }, cancelled = { code: 'CANCELLED' }
 const MiB = 1024 * 1024
@@ -41,10 +43,13 @@ function fixture(groups) {
 
 async function collect(ctx, args = ctx.args) {
   const token = await ctx.searchStart(args)
+  const receive = searchPages(args)
   const pages = []
   do {
     const before = ctx.reads.length
     pages.push(await ctx.searchNext(token))
+    const page = pages.at(-1)
+    assert.deepEqual(receive(page)?.stats, page.stats, 'the Client must accept a valid Host page')
     assert.ok(ctx.reads.length - before <= 4)
     assert.ok(pages.length <= 100)
   } while (!pages.at(-1).done)
@@ -90,6 +95,27 @@ test('检索必须逐项绑定勾选时的项目主目录，拒绝丢失、错�
   projects.pop()
   await assert.rejects(searchStart(args), { code: 'INVALID_FILE' })
   assert.equal(ctx.probes.length + ctx.reads.length, 0)
+})
+
+test('登记回执重复时不按顺序猜测目录，也不把勾选项误报为已移动', async () => {
+  const ctx = fixture([['x'], ['x']])
+  const rows = ctx.service.indexProjects()
+  const other = { ...rows[0], path: '/other', scopeKey: 'f'.repeat(64) }
+  const unavailable = { code: 'SEARCH_UNAVAILABLE', details: { changedWorkspaceIds: [], unavailableWorkspaceIds: ['w0'] } }
+  for (const index of [[...rows, other], [other, ...rows]]) {
+    ctx.service.indexProjects = () => index
+    await assert.rejects(ctx.searchStart(ctx.args), unavailable)
+  }
+  assert.equal(ctx.probes.length + ctx.reads.length, 0)
+  ctx.service.indexProjects = () => rows
+  const token = await ctx.searchStart(ctx.args)
+  const read = ctx.service.read
+  ctx.service.read = (...args) => {
+    ctx.service.indexProjects = () => [other, ...rows]
+    return read(...args)
+  }
+  await assert.rejects(ctx.searchNext(token), unavailable)
+  await assert.rejects(ctx.searchNext(token), cancelled)
 })
 
 test('转义正则元字符，保留空格，按原始 UTF-16 列号定位，大小写可选且每行只命中一次', async () => {
@@ -215,6 +241,33 @@ test('项目探测失败、文件无权读取或过期时仅报告安全原因�
   assert.equal(JSON.stringify(pages).includes('secret'), false)
 })
 
+test('文件标识不完整不发读取；读回名称、目录或版本异常不产生错误命中', async () => {
+  const ctx = fixture([[{ id: '', text: 'x' }, { path: null, text: 'x' }, { name: '', text: 'x' },
+    'x', { directory: '/projects/0/4', text: 'x' }, 'x', 'x']])
+  ctx.docs.get('0-3').name = 'CLAUDE.md'
+  ctx.docs.get('0-4').directory = '/other'
+  ctx.docs.get('0-5').version = 123
+  const [page] = await collect(ctx)
+  assert.deepEqual(ctx.reads.map(r => r.id), ['0-3', '0-4', '0-5', '0-6'])
+  assert.deepEqual(page.hits.map(h => h.id), ['0-6'])
+  assert.deepEqual(page.skipped[0], { workspaceId: 'w0', reason: 'INVALID_FILE' })
+  assert.deepEqual(page.skipped.slice(1).map(s => s.reason), ['STALE_VERSION', 'STALE_VERSION', 'STALE_VERSION'])
+  assert.equal(page.stats.skipped, 4)
+})
+
+test('核对读回的原始字节数：保留 BOM 和混合换行的正常命中，不展示缺字正文', async () => {
+  const original = '\uFEFFx中\r\nx\nx\r'
+  const entry = { text: 'x中\nx\nx\n', size: Buffer.byteLength(original), format: fileFormat(original) }
+  const ctx = fixture([[entry, entry, 'x中', 'x中']])
+  ctx.docs.get('0-1').text = 'x\nx\nx\n'
+  ctx.docs.get('0-2').text = 'x'
+  ctx.docs.get('0-3').text = 'x\uD800'
+  const [page] = await collect(ctx)
+  assert.deepEqual(page.hits.map(h => [h.id, h.line]), [['0-0', 1], ['0-0', 2], ['0-0', 3]])
+  assert.deepEqual(page.skipped.map(s => s.reason), Array(3).fill('STALE_VERSION'))
+  assert.equal(page.stats.skipped, 3)
+})
+
 test('不同文件上限 128，命中上限 200；跨批次精确截断并释放令牌', async () => {
   const files = fixture([Array(130).fill('a')])
   const last = (await collect(files)).at(-1)
@@ -244,22 +297,43 @@ test('深层目录的不可读候选也受总量约束；去重后计算，空�
 })
 
 test('按文件原始字节预留 16 MiB，含 BOM/CRLF、失败和同批并发；剩余不足不发读请求', async () => {
-  const full = { text: '中'.repeat((MiB - 4) / 3) + '\n', size: MiB }
+  const original = '\uFEFF' + '中'.repeat((MiB - 7) / 3) + 'aa\r\n'
+  const full = { text: original.slice(1).replace('\r\n', '\n'), size: Buffer.byteLength(original), format: fileFormat(original) }
   for (const size of [MiB, MiB / 2]) {
-    const ctx = fixture([[...Array(15).fill(full), { text: 'a', size }, full, 'x']])
+    const ctx = fixture([[...Array(15).fill(full), 'a'.repeat(size), full, 'x']])
     const read = ctx.service.read
     ctx.service.read = async (...args) => {
       const item = await read(...args)
       if (item.id === '0-2') throw Object.assign(new Error(), { code: 'INVALID_TEXT' })
       return item
     }
-    const page = (await collect(ctx)).at(-1)
+    const pages = await collect(ctx), page = pages.at(-1)
+    assert.equal(pages.length, size === MiB ? 4 : 5)
+    assert.equal(page.stats.files, 16)
+    assert.ok(page.done && page.limited)
     assert.equal(page.limit, 'bytes')
     assert.equal(page.stats.bytes, 15 * MiB + size)
     assert.equal(page.stats.skipped, 1)
     assert.equal(ctx.reads.length, 16)
     assert.equal(ctx.reads.reduce((n, r) => n + r.maxBytes, 0), page.stats.bytes)
+    if (size < MiB) {
+      assert.deepEqual(page.stats, pages.at(-2).stats)
+      assert.deepEqual(page.hits, [])
+      assert.deepEqual(page.skipped, [])
+    }
   }
+})
+
+test('同一批次超出余量时只计入已处理的文件，保留本批命中和跳过项', async () => {
+  const full = 'a'.repeat(MiB)
+  const ctx = fixture([[...Array(15).fill(full), 'b'.repeat(MiB / 2), 'x',
+    { status: 'unavailable', reason: 'ACCESS_DENIED' }, { size: MiB + 1 }, full]])
+  const page = (await collect(ctx)).at(-1)
+  assert.equal(page.limit, 'bytes')
+  assert.deepEqual(page.stats, { projects: 1, totalProjects: 1, files: 19, bytes: 15.5 * MiB + 1, hits: 1, skipped: 2, duplicates: 0 })
+  assert.deepEqual(page.hits.map(h => h.id), ['0-16'])
+  assert.deepEqual(page.skipped.map(s => s.reason), ['ACCESS_DENIED', 'TOO_LARGE'])
+  assert.equal(ctx.reads.length, 17)
 })
 
 test('单令牌禁止并发翻页，主动取消、RPC 中断及卸载均中止进行中的操作，不返回迟到结果', async () => {

@@ -8,7 +8,7 @@
 .dpm-find-options, .dpm-find-skipped, .dpm-find-results { overflow-y: auto; max-height: 172px; }
 .dpm-find-options { margin: 5px 0; }
 .dpm-find-options label {
-  display: grid; grid-template-columns: auto minmax(0,1fr); align-items: center;
+  display: grid; grid-template-columns: auto minmax(0,1fr) auto; align-items: center;
   gap: 1px 7px; padding: 6px 9px; border-radius: 8px; cursor: pointer;
 }
 .dpm-root .dpm-find-options input { margin: 0; accent-color: var(--brand); }
@@ -24,6 +24,8 @@
 .dpm-find-file { margin: 0 0 6px 9px; border-left: 1px solid var(--line); padding-left: 4px; }
 .dpm-find-file > bdi { display: block; padding: 3px 6px; font-size: 11px; color: var(--muted); }
 .dpm-root .dpm-find-file .dpm-row { display: block; padding: 6px; }
+.dpm-root .dpm-find-file .dpm-row[aria-current=true] { background: var(--accent); box-shadow: inset 3px 0 var(--brand); }
+.dpm-find-hint strong { color: var(--ink); }
 .dpm-find-file .dpm-row small { display: block; color: var(--brand); font-variant-numeric: tabular-nums; }
 .dpm-find-file .dpm-row > span { font: 12px/1.6 var(--mono); white-space: pre-wrap; tab-size: 4; }
 .dpm-find-file mark { color: var(--ink); background: color-mix(in srgb, var(--brand) 25%, transparent); border-radius: 3px; }
@@ -32,5 +34,5 @@
   .dpm-root .dpm-find button:not(:disabled):hover { background: var(--soft); }
 }
 @media (pointer: coarse) {
-  .dpm-root .dpm-find button, .dpm-find summary { min-height: 42px; }
+  .dpm-root .dpm-find .dpm-project-options button, .dpm-root .dpm-find button, .dpm-find summary { min-height: 42px; }
 }

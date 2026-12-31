@@ -90,6 +90,12 @@ test('查询验证与检索限制一致；双语标签占位符一致', () => {
 
 const request = { workspaceIds: ['w'], scopeKeys: ['a'.repeat(64)], query: 'Test', caseSensitive: false }
 
+function response(snippet, workspaceId = 'w', totalProjects = 1, done = true) {
+  const hit = { workspaceId, id: 'file', name: 'AGENTS.md', path: '/p/AGENTS.md', version: 'v', line: 1, column: 1, snippet }
+  return { done, hits: [hit], skipped: [], limited: false, limit: null,
+    stats: { projects: totalProjects, totalProjects, files: done ? 1 : 4, bytes: snippet.length, hits: 1, skipped: 0, duplicates: 0 } }
+}
+
 test('与主机按页同步：保留命中原对象、跳过原因、限制和累计统计，正常完成不重复取消', async () => {
   const files = Array.from({ length: 5 }, (_, i) => ({ id: String(i), workspaceId: 'w', path: `/p/${i}/AGENTS.md`,
     scope: 'project', name: 'AGENTS.md', size: 4, status: i === 1 ? 'unavailable' : 'exists', reason: 'ACCESS_DENIED' }))
@@ -139,18 +145,18 @@ test('翻页期间重新搜索：立即释放旧令牌，忽略迟到的结果�
       calls.push([name, input.token])
       if (name === 'searchCancel') return { cancelled: true }
       if (input.token === 'Test') { waiting.resolve(); return page.promise }
-      return { done: true, stats: {}, hits: ['new'], skipped: [] }
+      return response('new')
     }
     const accept = value => states.push(value)
     const previous = runner.run(call, request, accept)
     await waiting.promise
     await runner.run(call, { ...request, query: 'new' }, accept)
     if (reject) page.reject(new Error('stale'))
-    else page.resolve({ done: false, stats: {}, hits: ['old'], skipped: [] })
+    else page.resolve(response('Test old', 'w', 1, false))
     await previous
     assert.deepEqual(calls, [['searchNext', 'Test'], ['searchCancel', 'Test'], ['searchNext', 'new']])
     assert.equal(states.length, 3)
-    assert.deepEqual(states.at(-1).hits, ['new'])
+    assert.deepEqual(states.at(-1).hits.map(hit => hit.snippet), ['new'])
   }
 })
 
@@ -160,10 +166,10 @@ test('混合错误移除已显示的结果，仅保留此次选中的失效、�
   await createFindRunner().run(name => {
     if (name === 'searchStart') return { token: 'id' }
     if (name === 'searchCancel') return
-    if (first) { first = false; return { done: false, stats: {}, hits: ['old'], skipped: [] } }
+    if (first) { first = false; return response('Test old', 'a', 3, false) }
     throw { code: 'INVALID_FILE', details: { changedWorkspaceIds: ['outside', 'b', 'b'], unavailableWorkspaceIds: ['a', 'outside'] } }
-  }, { ...request, workspaceIds: ['a', 'b', 'c'] }, value => states.push(value))
-  assert.deepEqual(states[1].hits, ['old'])
+  }, { ...request, workspaceIds: ['a', 'b', 'c'], scopeKeys: ['a', 'b', 'c'].map(id => id.repeat(64)) }, value => states.push(value))
+  assert.deepEqual(states[1].hits.map(hit => hit.snippet), ['Test old'])
   assert.deepEqual(states.at(-1), { error: 'findScopeChanged', changedWorkspaceIds: ['b'], unavailableWorkspaceIds: ['a'] })
 })
 

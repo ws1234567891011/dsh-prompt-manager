@@ -21,7 +21,7 @@ const labels = {
   SNAPSHOT_INVALID: ['读取结果不完整，或同一版本的内容不一致。未替换草稿或合并选择。请在面板内重试或刷新。', 'The response was incomplete or inconsistent with the same version. Your draft and merge choices were not replaced. Retry or refresh within this panel.'],
   reviewExpired: ['保存目标已变化，草稿已保留。请核对目标并重新检查。', 'The save target changed. Your draft is intact. Verify the target and review again.'],
   remoteFile: ['当前是远程会话。可查看本机文件、编辑草稿和对比内容；请切到有权限的本机会话，重新检查后保存。', 'This session is remote. You can view local files, edit drafts and compare changes. Switch to an authorized local session and review again to save.'],
-  hitGone: ['文件或草稿已变更，无法确定原匹配位置，请重新搜索。', 'The file or draft changed and the match is no longer clear. Search again.'],
+  hitGone: ['文件或草稿已变更，无法确定匹配位置。请核对当前正文；重新搜索只查已保存的文件。', 'The file or draft changed and the match is unclear. Check the current text. A new search only checks saved files.'],
   hitMoved: ['内容与检索时不同，已在当前文本中重新定位。', 'The content has changed. The match was located again in the current text.'],
   nav: ['提示词', 'Prompts'], title: ['提示词管理', 'Prompt manager'],
   rules: ['系统规则', 'System rules'], global: ['全局文件', 'Global files'], project: ['当前项目', 'Current project'],

@@ -1,3 +1,6 @@
+import { findPattern, SEARCH_LIMITS } from '../lib/shared.js'
+import { searchPages } from './search-pages.js'
+
 export const findLabels = {
   findTitle: ['搜索项目正文', 'Search project contents'],
   findChoose: ['勾选要搜索的项目', 'Select projects to search'],
@@ -13,16 +16,22 @@ export const findLabels = {
   findQuery: ['搜索已保存的指令文件', 'Search saved instruction files'],
   findInvalid: ['请输入非空的单行文本，最多 256 个字符。', 'Enter nonblank, single-line text (up to 256 characters).'],
   findCase: ['区分大小写', 'Match case'], findStart: ['搜索', 'Search'],
-  findHint: ['按原文查找，每行只列首处。上限：128 个文件、16 MiB、200 行。', 'Literal search, first match per line. Limits: 128 files, 16 MiB, 200 lines.'],
+  findHint: ['只查已保存的正文，不含草稿。每行列首处匹配，最多 128 个文件、16 MiB、200 行。', 'Saved text only, not drafts. First match per line. Limits: 128 files, 16 MiB, 200 lines.'],
+  findNeedProjects: ['请先在上方勾选要搜索的项目。', 'Select at least one project above to search.'],
   findSearching: ['正在搜索…', 'Searching…'], findStopped: ['已停止搜索。', 'Search stopped.'],
   findExpired: ['搜索已中断或过期，请重新搜索。', 'Search interrupted or expired. Search again.'],
+  findIncomplete: ['搜索结果不完整或前后不一致，已清除本次结果。请重新搜索。', 'Search results were incomplete or inconsistent. Results cleared. Search again.'],
   findFailed: ['搜索失败，请检查连接和项目范围后重试。', 'Search failed. Check the connection and selected projects, then retry.'],
-  findStats: ['项目 {projects}/{total} · 文件 {files} · 命中 {hits} 行', 'Projects {projects}/{total} · Files {files} · Matching lines {hits}'],
+  findStats: ['项目 {projects}/{total} · 已检查 {files} 个文件 · 命中 {hits} 行', 'Projects {projects}/{total} · Files checked: {files} · Matching lines: {hits}'],
+  findHitStats: ['项目 {projects}/{total} · 命中 {hits} 行', 'Projects {projects}/{total} · Matching lines: {hits}'],
   findNone: ['在已检查的文件中没有匹配。', 'No matches in the files checked.'],
+  findPartial: ['部分内容未检查，结果可能不完整。', 'Some content was not checked. Results may be incomplete.'],
+  findNoFiles: ['所选项目中没有已保存的指令文件。', 'No saved instruction files in the selected projects.'],
+  findNoChecks: ['未能检查任何文件，请查看跳过原因。', 'No files could be checked. See the skipped items for details.'],
   findDuplicates: ['已忽略 {count} 个重复文件。', 'Duplicate files ignored: {count}.'],
   findSkipped: ['跳过 {count} 项，查看原因', 'Skipped: {count} — show reasons'],
   findChanged: ['文件在搜索时发生变化。', 'File changed during search.'],
-  findFiles: ['已达 128 个文件上限，结果可能不完整。', '128-file limit reached. Results may be incomplete.'],
+  findFiles: ['已达 128 个候选文件上限（含跳过的文件），结果可能不完整。', '128 candidate files reached, including skipped files. Results may be incomplete.'],
   findBytes: ['受 16 MiB 读取上限限制，结果可能不完整。', 'Search stopped at the 16 MiB read budget. Results may be incomplete.'],
   findHits: ['仅显示前 200 行命中，请缩小范围。', 'Showing the first 200 matching lines. Narrow the search.'],
   findPosition: ['第 {line} 行，第 {column} 列', 'Line {line}, column {column}'],
@@ -31,11 +40,18 @@ export const findLabels = {
 // Match the Host's single-line, literal /u search. Never lowercase the body:
 // case conversion can change its UTF-16 length, invalidating textarea offsets.
 export function validFindQuery(query) {
-  return typeof query === 'string' && query.length <= 256 && !!query.trim() && !/[\r\n\0\uD800-\uDFFF]/u.test(query)
+  return typeof query === 'string' && query.length <= SEARCH_LIMITS.query && !!query.trim() && !/[\r\n\0\uD800-\uDFFF]/u.test(query)
 }
 
-export function findPattern(query, caseSensitive) {
-  return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), caseSensitive ? 'gu' : 'giu')
+export function searchSummary({ stats, skipped, running, limit }) {
+  if (!stats) return {}
+  // The Host reads in parallel. Once the line cap is hit, not every file in
+  // the final batch is matched, even if it has already been read successfully.
+  if (limit === 'hits') return { label: 'findHitStats' }
+  // A failed project probe has no file ID and never counted as a file.
+  const files = stats.files - skipped.filter(row => row.id !== undefined).length
+  const empty = running || stats.hits ? null : files ? 'findNone' : skipped.length ? 'findNoChecks' : 'findNoFiles'
+  return { label: 'findStats', files, empty, partial: !running && files > 0 && skipped.length > 0 }
 }
 
 export function locateHit(hit, text, query, caseSensitive = false, trustCoordinates = true) {
@@ -143,17 +159,18 @@ export function createFindRunner() {
       if (!token || typeof token !== 'string') throw new Error('Invalid search token')
       job.token = token
       if (active !== job) return release(job)
-      let hits = [], skipped = []
+      const collect = searchPages(input)
       while (active === job) {
         const page = await call('searchNext', { token })
         if (active !== job) return
-        if (typeof page.done !== 'boolean' || !page.stats || !Array.isArray(page.hits) || !Array.isArray(page.skipped)) {
-          throw new Error('Invalid search page')
+        const result = collect(page)
+        if (!result) {
+          cancel()
+          publish({ error: 'findIncomplete' })
+          return
         }
-        hits = hits.concat(page.hits)
-        skipped = skipped.concat(page.skipped)
-        if (page.done) active = null
-        publish({ running: !page.done, stats: page.stats, limit: page.limit, hits, skipped })
+        if (!result.running) active = null
+        publish(result)
       }
     } catch (error) {
       if (active !== job) return

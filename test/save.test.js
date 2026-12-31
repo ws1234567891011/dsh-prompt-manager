@@ -61,7 +61,7 @@ test('跨面板并发提交提示忙碌，不消耗另一份检查结果，也�
   }
 })
 
-const project = { id: 'f', scope: 'project', workspaceId: 'p', path: '/p/AGENTS.md', version: null,
+const project = { id: 'f', scope: 'project', workspaceId: 'p', path: '/p/AGENTS.md', name: 'AGENTS.md', directory: '/p', version: null,
   text: '', status: 'missing', format: fileFormat('') }
 const draft = { ...fileDoc(project, 's'), editing: true, text: 'draft' }
 const saved = { ...project, version: '2', status: 'exists', size: 5, text: 'draft', format: fileFormat('draft') }
@@ -129,6 +129,7 @@ test('明确的权限拒绝不二次调用，不重试、不覆盖其他草稿�
 
 test('不完整或错目标的成功帧必须重读；同文不同字节、路径或工作区不能当作成功', async () => {
   for (const patch of [{ id: 'another' }, { path: '/elsewhere' }, { workspaceId: 'x' }, { scope: 'global' },
+    { name: 'other' }, { directory: undefined }, { workspaceTitle: {} }, { version: 'v\0' }, { version: 'x'.repeat(4097) },
     { version: undefined }, { version: '' }, { version: null }, { format: undefined }, { status: 'missing' },
     { format: fileFormat('\uFEFFdraft') }, { size: saved.size + 1 }]) {
     const bad = { ...saved, ...patch }, names = []
@@ -158,6 +159,23 @@ test('规则回执核对版本和全组内容，保留存储拒绝和并发冲�
   assert.deepEqual(await commitDraft(rules, 's', async name => name === 'list' ? { ...value, suggestion: {}, files: [] } : original), { verified: true, value })
 })
 
+test('规则成功帧和断连读回都必须为相邻版本且精确匹配，不能把其他会话信息带回面板', async () => {
+  const disabled = { id: 'off', name: 'Hidden', enabled: false, text: 'not injected' }
+  const doc = { ...rulesDoc(original), rules: [a, disabled] }
+  const saved = { revision: 13, rules: doc.rules }
+  const reply = { ...saved, files: ['unrelated'], suggestion: { token: 'other' } }
+  assert.deepEqual(await commitDraft(doc, 's', async () => reply), { verified: false, value: saved })
+  for (const [bad, code] of [[{ ...saved, revision: 14 }, 'STALE_RULES'], [{ ...saved, revision: 12 }, 'UNKNOWN_SAVE'],
+    [{ ...saved, rules: [disabled, a] }, 'STALE_RULES'], [{ ...saved, rules: [a, { ...disabled, text: 'other' }] }, 'STALE_RULES'],
+    ...[null, a, { ...disabled, name: ' Hidden ' }, { ...disabled, enabled: 0 }, { ...disabled, extra: true }]
+      .map(row => [{ ...saved, rules: [a, row] }, 'UNKNOWN_SAVE'])]) {
+    const calls = []
+    await assert.rejects(commitDraft(doc, 's', async name => { calls.push(name); return bad }), { code })
+    assert.deepEqual(calls, ['saveRules', 'list'])
+    assert.deepEqual(await commitDraft(doc, 's', async name => name === 'list' ? reply : bad), { verified: true, value: saved })
+  }
+})
+
 test('断连后仅重读一次：三种文件入口、BOM、换行与规则回执的 148 种情况', async () => {
   const totals = {}
   async function verify(doc, fresh, expected, names) {
@@ -177,7 +195,7 @@ test('断连后仅重读一次：三种文件入口、BOM、换行与规则回�
     const names = target.workspaceId ? ['saveProjectFile', 'readProjectFile'] : ['saveFile', 'readFile']
     for (const bom of ['', '\uFEFF']) for (const eol of ['\n', '\r', '\r\n']) {
       const raw = bom + text.replaceAll('\n', eol)
-      const file = { ...target, path: '/p/AGENTS.md', id: 'original', status: 'exists', version: 'v1',
+      const file = { ...target, path: '/p/AGENTS.md', name: 'AGENTS.md', directory: '/p', id: 'original', status: 'exists', version: 'v1',
         text: 'base\n', format: fileFormat(bom + 'base' + eol) }
       const doc = { ...fileDoc(file, 's'), text }
       const good = { ...file, text, size: Buffer.byteLength(raw), format: fileFormat(raw), version: 'v2' }

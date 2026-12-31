@@ -2,9 +2,11 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { canResumeEntry, createDrafts, guardDrafts, listingTarget, openEntry, positionKey, restoreIssue, viaEntry } from '../ui/drafts.js'
 import { fileDoc, payload, rulesDoc } from '../ui/model.js'
+import { fileFormat } from '../lib/format.js'
 
 const file = id => ({ kind: 'file', sessionId: 's', editing: true, text: 'draft',
-  file: { path: `D:/repo/${id}`, version: '1', id, text: 'base' } })
+  file: { path: `D:/repo/${id}`, directory: 'D:/repo', name: id, version: '1', id, text: 'base',
+    scope: 'project', status: 'exists', size: 4, format: fileFormat('base') } })
 const rule = { ...rulesDoc({ revision: 1, rules: [] }), rules: [{ id: 'a', name: 'A', text: 'B', enabled: true }], selected: 'a' }
 
 test('11–12 规则、各文件草稿互不覆盖，别名使用核验过的入口和旧基准', () => {
@@ -79,7 +81,7 @@ test('刷新失败后重新选择同一入口应重读；其他文件的失败�
   assert.equal(canResumeEntry(doc, { ...entry, status: 'missing' }), false)
   assert.equal(canResumeEntry(doc, { ...entry, workspaceId: 'other' }), false)
   assert.equal(canResumeEntry(rule, entry, failure), false)
-  const fresh = { ...entry, version: '2', text: 'new' }
+  const fresh = { ...entry, version: '2', text: 'new', size: 3 }
   const { next } = await openEntry(createDrafts(), entry, 's', async () => fresh)
   assert.equal(next.text, 'new'); assert.equal(doc.text, 'base')
 })
@@ -88,7 +90,7 @@ test('打开另一项目失败或收到错目标时不影响原稿和合并；�
   const shelf = createDrafts(), a = file('a')
   shelf.track(a); shelf.pause(a, { ...a.file, version: '2' }, { choices: [{ text: '手动' }] })
   const hit = { id: 'b', path: 'D:/repo/b', workspaceId: 'w', version: '1', line: 3, column: 2 }
-  const fresh = { ...hit, scope: 'project', status: 'exists', version: '2', text: 'new' }
+  const fresh = { ...file('b').file, workspaceId: 'w', version: '2', text: 'new', size: 3 }
   for (const code of ['STALE_VERSION', 'FILE_ACCESS_DENIED', 'IO_ERROR']) {
     await assert.rejects(openEntry(shelf, hit, 's', async () => { throw { code } }), { code })
   }
@@ -108,7 +110,7 @@ test('从已验证的共用入口恢复草稿，外部变化不替换原始版�
   const shelf = createDrafts(), doc = file('shared')
   shelf.track(doc)
   const alias = { ...doc.file, scope: 'project', workspaceId: 'two', id: 'new-id', status: 'exists' }
-  const { next, issue } = await openEntry(shelf, alias, 'new-session', async () => ({ ...alias, version: '2', text: 'external' }))
+  const { next, issue } = await openEntry(shelf, alias, 'new-session', async () => ({ ...alias, version: '2', text: 'external', size: 8 }))
   assert.equal(issue, 'STALE_VERSION'); assert.equal(next.sessionId, 'new-session')
   assert.equal(next.file.text, 'base'); assert.equal(shelf.get(next), doc)
   assert.deepEqual(payload(next), { workspaceId: 'two', id: 'new-id', version: '1', text: 'draft' })

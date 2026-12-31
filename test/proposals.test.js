@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createManager, rpcHandler } from '../lib/manager.js'
+import { fileFormat } from '../lib/format.js'
 import { createDrafts } from '../ui/drafts.js'
 import { fileDoc, rulesDoc } from '../ui/model.js'
 import { reviewProposal } from '../ui/proposals.js'
@@ -11,6 +12,7 @@ const rules = text => [{ id: 'r', name: 'rule', text, enabled: true }]
 async function setup(kind, text = 'suggested', missing = false) {
   const stored = { revision: 3, rules: rules('base') }
   const file = { id: 'a'.repeat(64), path: '/sample/AGENTS.md', scope: 'project',
+    name: 'AGENTS.md', directory: '/sample', format: fileFormat(missing ? '' : 'base'), ...(!missing && { size: 4 }),
     status: missing ? 'missing' : 'exists', version: missing ? null : 'before', text: missing ? '' : 'base' }
   const manager = createManager({ global: { get: () => stored } }, {
     list: async () => ({ files: [{ ...file }] }), read: async () => ({ ...file }),
@@ -115,6 +117,23 @@ for (const kind of ['rules', 'file']) {
   })
 }
 
+test('预览建议的基准不能比原草稿更旧，同版本也不能替换成另一份原文', async () => {
+  for (const kind of ['rules', 'file']) {
+    const x = await setup(kind)
+    await assert.rejects(x.review(async (name, input) => {
+      const result = await x.call(name, input)
+      if (kind === 'rules' && name === 'list') result.rules[0].text = 'different'
+      if (kind === 'file' && name === 'suggestion') result.file.text = 'else'
+      return result
+    }), { code: 'STALE_PROPOSAL' })
+    assert.equal(x.shelf.get(x.mine), x.mine)
+    assert.equal(x.shelf.paused(x.mine).state.choices[0].text, 'manual')
+  }
+  const x = await setup('rules')
+  x.shelf.track({ ...x.mine, revision: x.stored.revision + 1 })
+  await assert.rejects(x.review(), { code: 'STALE_PROPOSAL' })
+})
+
 test('新建空文件不是无变化；错会话或错目标不能确认，原建议不会自动改绑', async () => {
   const x = await setup('file', '', true)
   const { recheck } = await x.review()
@@ -122,6 +141,21 @@ test('新建空文件不是无变化；错会话或错目标不能确认，原�
   for (const other of [undefined, null, 'other']) {
     await assert.rejects(reviewProposal(x.shelf, other, x.info, async (op, arg) =>
       (await rpcHandler(x.manager)(op, arg, undefined, { principal: { kind: 'owner' } })).value), { code: 'STALE_PROPOSAL' })
+  }
+})
+
+test('文件建议必须对应完整且唯一的本地入口；短缺的目录信息不能当作检索命中处理', async () => {
+  const x = await setup('file')
+  const f = x.file
+  for (const files of [null, [], [f, f], [f, { ...f, id: 'alias' }], ...[
+    { name: undefined }, { directory: undefined }, { workspaceId: 'elsewhere' }, { status: 'missing' }, { size: f.size + 1 },
+  ].map(patch => [{ ...f, ...patch }])]) {
+    await assert.rejects(x.review(async (name, input) => {
+      const reply = await x.call(name, input)
+      return name === 'list' ? { ...reply, files } : reply
+    }), { code: 'STALE_PROPOSAL' })
+    assert.equal(x.shelf.get(x.mine), x.mine)
+    assert.equal(x.shelf.paused(x.mine).state.choices[0].text, 'manual')
   }
 })
 

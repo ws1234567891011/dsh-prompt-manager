@@ -1,6 +1,7 @@
 import { diffLines } from 'diff'
-import { fileFormat, MAX_FILE_BYTES, storedText } from '../lib/format.js'
-import { assemble, sameRules } from '../lib/shared.js'
+import { matchesStoredFile } from '../lib/format.js'
+export { matchesStoredFile } from '../lib/format.js'
+import { assemble, exactRules, sameRules } from '../lib/shared.js'
 import { pathKey } from './project-state.js'
 export { pathKey, updateFileStatus } from './project-state.js'
 
@@ -99,17 +100,6 @@ export function changed(doc) {
   return !sameRules(doc.base, doc.rules)
 }
 
-// The file preview and the write receipt must agree on bytes hidden by the textarea.
-export function matchesStoredFile(file, text, value) {
-  if (!file.format || !value?.format || typeof file.format.bom !== 'boolean' ||
-      ![null, 'LF', 'CR', 'CRLF'].includes(file.format.eol) || typeof file.format.finalNewline !== 'boolean' ||
-      (file.format.mixed !== undefined && typeof file.format.mixed !== 'string')) return false
-  const stored = storedText(file.format, text)
-  if (value.size > MAX_FILE_BYTES || value.size !== new TextEncoder().encode(stored).length) return false
-  const expected = fileFormat(stored)
-  return ['bom', 'eol', 'mixed', 'finalNewline'].every(key => value.format[key] === expected[key])
-}
-
 // A preview is evidence for the local edit, never a replacement draft. Only
 // reproduce the host's documented normalization after validating the whole reply.
 export function reviewed(doc, preview) {
@@ -119,10 +109,7 @@ export function reviewed(doc, preview) {
     const rules = doc.rules.map(rule => ({ ...rule, name: rule.name.trim() }))
     const change = sameRules(doc.base, rules) ? 'unchanged' : 'update'
     if (preview.change !== change || preview.before !== assemble(doc.base) || preview.after !== assemble(rules) ||
-        !Array.isArray(preview.rules) || preview.rules.length !== rules.length || !rules.every((rule, i) => {
-          const other = preview.rules[i]
-          return other && other.id === rule.id && other.name === rule.name && other.enabled === rule.enabled && other.text === rule.text
-        })) mismatch()
+        !exactRules(rules, preview.rules)) mismatch()
     return { ...doc, rules }
   }
   const { file } = doc, text = doc.text.replace(/\r\n?/g, '\n')

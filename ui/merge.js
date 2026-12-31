@@ -10,6 +10,7 @@ export const mergeLabels = {
   mergeHit: ['已恢复此文件的合并。完成或取消合并后，再点搜索结果定位。', 'File merge restored. Finish or cancel the merge, then select the search result again to jump to it.'],
   mergeAdopt: ['采用对比版本', 'Use compared version'],
   mergeSame: ['合并结果与对比版本一致，无需写入。采用后将放弃原草稿和合并选择。', 'The result matches the compared version. No write is needed. Using it discards the original draft and merge choices.'],
+  mergeBlocked: ['无法确认对比版本仍有效，暂不能采用。草稿和合并选择已保留，可取消合并后重新对比。', 'The compared version cannot be confirmed. Your draft and choices are kept. Cancel the merge to compare again.'],
   mergeAdoptQuestion: ['确认采用对比版本？重新核对版本成功后，将放弃原草稿、合并选择和暂存的手动编辑。', 'Use the compared version? Once verified, the original draft, choices and manual edits will be discarded.'],
   mergeAdopted: ['已重新核对并采用对比版本，无需保存。', 'Compared version verified and loaded. No save needed.'],
   mergeLocked: ['请先完成或取消合并，再新增、复制或批量修改规则。', 'Finish or cancel the merge before adding, duplicating or bulk editing rules.'],
@@ -32,10 +33,10 @@ export const mergeLabels = {
 
 // A result identical to storage retires a draft (including hidden manual edits).
 // The label and the confirmation must always agree on that consequence.
-export function mergeDecision(merged) {
+export function mergeDecision(merged, blockAdopt = false) {
   if (!merged) return null
   return changed(merged) ? { label: 'mergeAccept', hint: 'mergeHint' }
-    : { label: 'mergeAdopt', hint: 'mergeSame', question: 'mergeAdoptQuestion' }
+    : { label: 'mergeAdopt', hint: blockAdopt ? 'mergeBlocked' : 'mergeSame', question: 'mergeAdoptQuestion' }
 }
 
 const fields = ['name', 'text', 'enabled']

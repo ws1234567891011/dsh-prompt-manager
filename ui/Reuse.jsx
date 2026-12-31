@@ -89,7 +89,7 @@ export function Reuse(props) {
   return <ReuseEditor key={key} {...props}/>
 }
 
-function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
+function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, conflict }) {
   const [reader] = useState(createReuseReader)
   const [groupKey, setGroupKey] = useState('')
   const groups = useMemo(() => reuseGroups(listing, sessionId, groupKey), [listing, sessionId, groupKey])
@@ -103,7 +103,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
   const [change, setChange] = useState(null)
   const group = groups.find(item => item.key === groupKey)
   const selected = group?.files.find(item => item.id === id)
-  const issue = reuseTargetIssue(doc, listing, sessionId)
+  const issue = conflict ? 'STALE_VERSION' : reuseTargetIssue(doc, listing, sessionId)
   const invalid = issue || (id && !selected ? 'reuseLost' : selected && sameFile(doc.file, selected) ? 'reuseSame' : null)
   const plan = useMemo(() => source && reusePlan(doc, source), [doc, source])
   const previous = undoReuse(doc, change)
@@ -112,9 +112,10 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
   const canReplace = ready && plan.replace != null
 
   useLayoutEffect(() => {
+    // A panel request supersedes in-flight reads, not an already completed undo point.
     setPending(false); setQuestion(false)
     return () => reader.cancel()
-  }, [reader, doc])
+  }, [reader, doc, busy])
   const selectedKey = sourceKey(selected)
   useLayoutEffect(() => {
     if (!id || (!invalid && selectedKey === sourceKey(source ?? selected))) return
@@ -139,7 +140,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
     setNotice(next.notice)
   }
   function undo() {
-    if (!previous || issue || pending) return
+    if (!previous || pending || busy) return
     if (!update(previous)) return
     setChange(null); setNotice('reuseUndone')
   }
@@ -192,7 +193,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose }) {
     </>}
     <p>{t('reuseNote')}</p>
     <div className="dpm-line">
-      {previous && <Button disabled={!!issue || pending} onClick={undo}>{t('reuseUndo')}</Button>}
+      {previous && <Button disabled={pending} onClick={undo}>{t('reuseUndo')}</Button>}
       <span className="dpm-flex"/>
       <Button disabled={!canReplace} onClick={() => setQuestion(true)}>{t('reuseReplace')}</Button>
       <Button icon="add" variant="primary" disabled={!ready || plan.append == null || !!appended}

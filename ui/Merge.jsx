@@ -5,12 +5,11 @@ import { PagedText, WhitespaceToggle } from './PagedText.jsx'
 import { reviewKey } from './paging.js'
 import style from './merge.css'
 
-const sides = [['base', 'mergeBase'], ['latest', 'latest'], ['draft', 'mergeDraft']]
+const sides = [['base', 'mergeBase'], ['latest', 'mergeSnapshot'], ['draft', 'mergeDraft']]
 
-function Columns({ values, t, render, choice, choose, restored }) {
+function Columns({ values, t, render, choice, choose }) {
   return <div className="dpm-merge-columns">
-    {sides.map(([side, key]) => {
-      const label = restored && side === 'latest' ? 'mergeSnapshot' : key
+    {sides.map(([side, label]) => {
       return <div key={side}>
         {choose && side !== 'base'
           ? <Button aria-pressed={choice === side} onClick={() => choose(side)}>{choice === side && '✓ '}{t(label)}</Button>
@@ -29,7 +28,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
   const current = state.plan === plan ? state : saved
   const choices = current?.choices ?? {}, edits = current?.edits ?? {}
   const merged = plan.resolve(choices)
-  const decision = mergeDecision(merged)
+  const decision = mergeDecision(merged, blockAdopt)
   const pending = plan.conflicts.filter((_, i) => choices[i] === undefined || choices[i] === 'manual').length
   if (plan.error) return <p role="alert" className="dpm-red">{t(plan.error)}</p>
 
@@ -51,7 +50,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
     <style>{style}</style>
     {saved && <p role="status">{t('mergePaused')}</p>}
     <div className="dpm-line"><WhitespaceToggle {...{ show, setShow, t }}/></div>
-    {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} restored={!!saved} {...{ t, render }}/>}
+    {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} {...{ t, render }}/>}
     <div className="dpm-line"><strong role="status">{pending ? t('mergePending', { count: pending }) : t('mergeReady')}</strong></div>
     {plan.conflicts.map((conflict, i) => {
       const { field, id, start, end } = conflict
@@ -65,7 +64,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt }) {
       }
       return <fieldset key={i} className="dpm-merge-item">
         <legend>{i + 1}. {id && `${names.get(id)} · ${id} / `}{heading}</legend>
-        <Columns values={conflict} restored={!!saved} {...{ t, render, choice, choose }}/>
+        <Columns values={conflict} {...{ t, render, choice, choose }}/>
         {conflict.editable && <Button aria-pressed={manual} onClick={() => choose(edits[i] ?? 'manual')}>
           {manual && '✓ '}{t('mergeManual')}</Button>}
         {manual && <><p>{t('mergeManualNote')}</p><textarea aria-label={`${t('mergeManual')} · ${heading}`} spellCheck={false}

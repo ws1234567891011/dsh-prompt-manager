@@ -1,15 +1,10 @@
+import { exactRules, validRuleSnapshot } from '../lib/shared.js'
 import { changed, fileDoc, fileEndpoint, fileTarget, pathKey, rulesDoc } from './model.js'
+import { matchesEntry, ruleSnapshot, sameEntry, sameVersion, validFileSnapshot } from './snapshots.js'
 
 export const MAX_DRAFTS = 8
 export const draftKey = doc => doc.kind === 'rules' ? 'rules' : pathKey(doc.file.path)
 export const positionKey = doc => doc?.kind === 'rules' ? `rules:${doc.selected}` : doc && draftKey(doc)
-
-// Unlike the save comparison, a merge must distinguish even untrimmed names.
-const exactRules = (a, b) => a === b || (a.length === b.length && a.every((r, i) =>
-  r.id === b[i].id && r.name === b[i].name && r.enabled === b[i].enabled && r.text === b[i].text))
-const ruleSnapshot = ({ revision, rules }) => ({ revision, rules })
-export const sameEntry = (a, b) => a.id === b.id && a.path === b.path && a.workspaceId === b.workspaceId && a.scope === b.scope
-const sameVersion = (a, b) => a.version === b.version && a.text === b.text
 
 export function sameDraft(a, b) {
   if (a.kind !== b.kind || a.proposal !== b.proposal || a.proposedIn !== b.proposedIn) return false
@@ -22,17 +17,19 @@ export async function readComparison(doc, sessionId, call) {
   if (sessionId === undefined) throw { code: 'SESSION_UNAVAILABLE' }
   if (doc.kind === 'rules') {
     const value = await call('list', { sessionId })
-    if (!Number.isSafeInteger(value?.revision) || value.revision < doc.revision || !Array.isArray(value.rules)) {
-      throw { code: 'STORAGE_FAILED' }
+    if (!validRuleSnapshot(value) || (value.revision === doc.revision && !exactRules(value.rules, doc.base))) {
+      throw { code: 'SNAPSHOT_INVALID' }
     }
+    if (value.revision < doc.revision) throw { code: 'STORAGE_FAILED' }
     return ruleSnapshot(value)
   }
   const file = doc.file
   if (!file.workspaceId && file.scope === 'project' && doc.sessionId !== sessionId) throw { code: 'sessionChanged' }
   const value = await call(fileEndpoint('read', file), fileTarget(file, sessionId))
-  if (!value || !sameEntry(file, value)) throw { code: 'INVALID_FILE' }
-  if (typeof value.text !== 'string' || !(value.status === 'missing' && value.version === null && value.text === '' ||
-      value.status === 'exists' && typeof value.version === 'string' && value.version)) throw { code: 'IO_ERROR' }
+  if (!value || !matchesEntry(file, value)) throw { code: 'INVALID_FILE' }
+  if (!validFileSnapshot(value) || (typeof file.text === 'string' && value.version === file.version && !sameVersion(file, value))) {
+    throw { code: 'SNAPSHOT_INVALID' }
+  }
   return value
 }
 
@@ -41,6 +38,13 @@ export async function readComparison(doc, sessionId, call) {
 export function listingTarget(shelf, listing, active = shelf.last()) {
   if (active?.file) return shelf.get(active) ?? active
   return shelf.entries.get('rules') ?? rulesDoc(listing, active?.selected)
+}
+
+// Undo is bound to the exact object in the reuse editor. A metadata refresh
+// must not replace it, even when reuse brought the text back to its baseline.
+export function keepReuse(mode, doc, next) {
+  return mode === 'reuse' && !!doc?.file && !!next.file && doc.editing && next.editing &&
+    doc.sessionId === next.sessionId && sameEntry(doc.file, next.file) && sameDraft(doc, next)
 }
 
 // An unsuccessful refresh leaves the old editor open, not a fresh copy.
@@ -57,6 +61,7 @@ export async function openEntry(shelf, file, sessionId, call) {
   const entry = file.workspaceId && !file.scope ? { ...file, scope: 'project' } : file
   const value = await readComparison({ kind: 'file', file: entry, sessionId }, sessionId, call)
   const draft = shelf.get({ file: value })
+  if (draft && draft.file.version === value.version && !sameVersion(draft.file, value)) throw { code: 'SNAPSHOT_INVALID' }
   const next = draft ? viaEntry(draft, value, sessionId) : fileDoc(value, sessionId)
   return { value, next, issue: draft ? shelf.issue(next, value) : null }
 }
@@ -66,9 +71,11 @@ export async function openEntry(shelf, file, sessionId, call) {
 export async function reloadComparison(doc, compared, sessionId, call, keepResult = false) {
   const fresh = await readComparison(doc, sessionId, call)
   if (doc.kind === 'rules' && fresh.revision < compared.revision) throw { code: 'STORAGE_FAILED' }
-  if (keepResult && !(doc.kind === 'rules'
-    ? fresh.revision === compared.revision && exactRules(fresh.rules, compared.rules)
-    : sameVersion(fresh, compared))) throw { code: 'mergeAdvanced' }
+  const rules = doc.kind === 'rules'
+  const sameId = rules ? fresh.revision === compared.revision : fresh.version === compared.version
+  const identical = rules ? exactRules(fresh.rules, compared.rules) : sameVersion(fresh, compared)
+  if (sameId && !identical) throw { code: 'SNAPSHOT_INVALID' }
+  if (keepResult && !sameId) throw { code: 'mergeAdvanced' }
   return { fresh, next: doc.kind === 'rules' ? rulesDoc(fresh, doc.selected) : fileDoc(fresh, sessionId) }
 }
 
@@ -154,7 +161,7 @@ export function guardDrafts(shelf, event) {
 }
 
 export function restoreIssue(doc, latest) {
-  if (doc.kind === 'rules') return doc.revision === latest.revision ? null : 'STALE_RULES'
+  if (doc.kind === 'rules') return doc.revision === latest.revision && exactRules(doc.base, latest.rules) ? null : 'STALE_RULES'
   if (draftKey(doc) !== pathKey(latest.path) || doc.file.id !== latest.id || doc.file.workspaceId !== latest.workspaceId) return 'INVALID_FILE'
-  return doc.file.version === latest.version && doc.file.text === latest.text ? null : 'STALE_VERSION'
+  return sameVersion(doc.file, latest) ? null : 'STALE_VERSION'
 }

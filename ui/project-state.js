@@ -2,8 +2,9 @@ import { MAX_FILE_BYTES } from '../lib/format.js'
 
 export const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\', '/').toLowerCase() : path
 
-const nonempty = value => typeof value === 'string' && value.length > 0 && !value.includes('\0')
-const validInfo = row => nonempty(row?.workspaceId) && row.workspaceId.length <= 512 &&
+export const nonempty = value => typeof value === 'string' && value.length > 0 && !value.includes('\0')
+export const validWorkspaceId = id => nonempty(id) && id.length <= 512
+const validInfo = row => validWorkspaceId(row?.workspaceId) &&
   (row.title == null || typeof row.title === 'string') && (row.path === '' || nonempty(row.path)) &&
   (row.scopeKey == null || nonempty(row.scopeKey))
 
@@ -20,11 +21,14 @@ export function projectIndex(rows, scopeGeneration) {
   return [...index.values()]
 }
 
-function validFiles(row) {
-  if (!nonempty(row.projectRoot) || !Array.isArray(row.files)) return false
+// The panel's local list has both global and session files; a registered
+// project's batch may contain only files belonging to that project.
+export function validEntries(files, workspaceId) {
+  if (!Array.isArray(files) || (workspaceId !== undefined && !validWorkspaceId(workspaceId))) return false
   const ids = new Set(), paths = new Set()
-  for (const file of row.files) {
-    if (file?.workspaceId !== row.workspaceId || file.scope !== 'project' || !nonempty(file.id) ||
+  for (const file of files) {
+    if (!file || file.workspaceId !== workspaceId || (file.scope !== 'project' && (workspaceId || file.scope !== 'global')) ||
+        !nonempty(file.id) || (file.workspaceTitle != null && typeof file.workspaceTitle !== 'string') ||
         !nonempty(file.path) || !nonempty(file.directory) || !nonempty(file.name) ||
         ids.has(file.id) || paths.has(pathKey(file.path))) return false
     if (file.status === 'exists') {
@@ -99,7 +103,7 @@ export function applyGroups(listing, rows, request) {
     if (!validInfo(row)) return failed(item)
     const moved = (item.path && row.path && item.path !== row.path) || (item.scopeKey && row.scopeKey && item.scopeKey !== row.scopeKey)
     if (moved || row.projectIssue || !row.path || (item.scopeUnavailable && item.scopeKey && !row.scopeKey) ||
-        !validFiles(row)) return failed(item, moved)
+        !nonempty(row.projectRoot) || !validEntries(row.files, item.workspaceId)) return failed(item, moved)
     observed.push(...row.files)
     const { workspaceId, title, path, projectRoot, files } = row
     return { workspaceId, title, path, projectRoot, files, pending: false, scopeKey: row.scopeKey ?? item.scopeKey, scopeGeneration: item.scopeGeneration,

@@ -3,12 +3,14 @@ import assert from 'node:assert/strict'
 import { fileDoc, rulesDoc, payload } from '../ui/model.js'
 import { mergeDecision, planMerge, restoreMerge } from '../ui/merge.js'
 import { createDrafts, viaEntry, readComparison, reloadComparison } from '../ui/drafts.js'
+import { fileFormat } from '../lib/format.js'
 
 const rule = (id, extra = {}) => ({ id, name: id, enabled: false, text: id, ...extra })
 const a = rule('a'), b = rule('b'), c = rule('c')
 const original = { ...rulesDoc({ rules: [a, b, c], revision: 1 }, 'b'), proposal: 'token', proposedIn: 'chat' }
 const rules = (remote, draft) => planMerge({ ...original, rules: draft }, { rules: remote, revision: 2 })
-const file = { id: 'x', workspaceId: 'one', path: '/x', status: 'exists', version: 'before', text: 'one\ntwo\nthree\n' }
+const file = { id: 'x', workspaceId: 'one', path: '/x', directory: '/', name: 'x', scope: 'project',
+  status: 'exists', version: 'before', text: 'one\ntwo\nthree\n', size: 14, format: fileFormat('one\ntwo\nthree\n') }
 const texts = (remote, draft, base = file.text) => planMerge({ ...fileDoc({ ...file, text: base }, 'chat'), proposal: 'token', text: draft },
   { ...file, text: remote, version: 'new' })
 
@@ -182,21 +184,31 @@ test('无变化的规则、文件或已删除文件都必须确认采用；仍�
     assert.equal(mergeDecision(plan.resolve()), null)
     assert.deepEqual(mergeDecision(plan.resolve(['latest'])),
       { label: 'mergeAdopt', hint: 'mergeSame', question: 'mergeAdoptQuestion' })
+    assert.deepEqual(mergeDecision(plan.resolve(['latest']), true),
+      { label: 'mergeAdopt', hint: 'mergeBlocked', question: 'mergeAdoptQuestion' })
+    assert.deepEqual(mergeDecision(plan.resolve(['draft']), true), { label: 'mergeAccept', hint: 'mergeHint' })
     assert.deepEqual(mergeDecision(plan.resolve(['draft'])), { label: 'mergeAccept', hint: 'mergeHint' })
   }
 })
 
 test('采用对比版本只重读当前目标，版本或正文变化时保留手动编辑；主动重载可读取之后的版本', async () => {
   const shelf = createDrafts(), doc = { ...fileDoc(file, 's'), text: 'mine' }
-  const latest = { ...file, text: 'theirs', version: 'v2' }
+  const latest = { ...file, text: 'theirs', size: 6, format: fileFormat('theirs'), version: 'v2' }
   const state = { plan: planMerge(doc, latest), choices: ['latest'], edits: [{ text: 'unsaved edit' }] }
   shelf.track(doc); shelf.pause(doc, latest, state)
-  for (const newer of [{ ...latest, version: 'v3' }, { ...latest, text: 'different' }]) {
+  for (const newer of [{ ...latest, version: 'v3' }, { ...latest, version: 'v3', text: 'different', size: 9 }]) {
     assert.equal(shelf.issue(doc, newer), 'mergeAdvanced')
     await assert.rejects(reloadComparison(doc, latest, 's', async () => newer, true), { code: 'mergeAdvanced' })
     assert.equal(shelf.get(doc), doc)
     assert.equal(shelf.paused(doc).state.edits[0].text, 'unsaved edit')
     assert.deepEqual((await reloadComparison(doc, latest, 's', async () => newer)).next, fileDoc(newer, 's'))
+  }
+  const inconsistent = { ...latest, text: 'different', size: 9 }
+  assert.equal(shelf.issue(doc, inconsistent), 'mergeAdvanced')
+  for (const adopt of [true, false]) {
+    await assert.rejects(reloadComparison(doc, latest, 's', async () => inconsistent, adopt), { code: 'SNAPSHOT_INVALID' })
+    assert.equal(shelf.get(doc), doc)
+    assert.equal(shelf.paused(doc).state.edits[0].text, 'unsaved edit')
   }
   const result = await reloadComparison(doc, latest, 's', async (op, args) => {
     assert.equal(op, 'readProjectFile'); assert.deepEqual(args, { id: file.id, workspaceId: file.workspaceId })
@@ -209,8 +221,12 @@ test('采用对比版本只重读当前目标，版本或正文变化时保留�
 
 test('采用规则快照核对版本和全部字段，禁止回退或沿用其他会话信息', async () => {
   const doc = { ...original, rules: [a, b] }, latest = { revision: 4, rules: [b, a] }
-  for (const value of [{ ...latest, revision: 5 }, { ...latest, rules: [b, { ...a, name: ' a ' }] }]) {
-    await assert.rejects(reloadComparison(doc, latest, 's', async () => value, true), { code: 'mergeAdvanced' })
+  const newer = { ...latest, revision: 5 }
+  await assert.rejects(reloadComparison(doc, latest, 's', async () => newer, true), { code: 'mergeAdvanced' })
+  assert.deepEqual((await reloadComparison(doc, latest, 's', async () => newer)).fresh, newer)
+  for (const name of [' a ', 'renamed']) for (const adopt of [true, false]) {
+    const value = { ...latest, rules: [b, { ...a, name }] }
+    await assert.rejects(reloadComparison(doc, latest, 's', async () => value, adopt), { code: 'SNAPSHOT_INVALID' })
   }
   await assert.rejects(reloadComparison(doc, latest, 's', async () => ({ ...latest, revision: 3 })), { code: 'STORAGE_FAILED' })
   const result = await reloadComparison(doc, latest, 's', async () => ({ ...latest, cwd: '/old' }), true)

@@ -10,6 +10,7 @@ import { fileFormat } from '../lib/format.js'
 import { fileInsights } from '../ui/insights.js'
 import { fileDoc, payload, updateFileStatus } from '../ui/model.js'
 import { createDrafts, openEntry } from '../ui/drafts.js'
+import { checkedListing, validFileSnapshot } from '../ui/snapshots.js'
 import { applyGroups, beginGroups, projectIndex } from '../ui/project-state.js'
 import { acceptPreview, checkedAction, reviewStamp } from '../ui/review.js'
 import { commitDraft } from '../ui/save.js'
@@ -250,6 +251,52 @@ test('严格拒绝损坏的 UTF-8、空字符、孤立代理项及超限的文�
   assert.equal(state.guards.length, 0)
 })
 
+test('版本未变但读到的字节数不符，拒绝读取、预览和写入，不能用有效 UTF-8 前缀作基准', async t => {
+  const { service, state, ctx } = await fixture(t)
+  const { id, path } = (await service.list('s')).files[2]
+  const original = '\uFEFF前缀\r\n正文'
+  await writeFile(path, original)
+  const { version } = await service.read('s', id)
+  for (const wrong of ['', '\uFEFF前缀\r\n', original + 'x']) {
+    ctx.fs.readBytes = async () => Buffer.from(wrong)
+    await assert.rejects(service.read('s', id), { code: 'STALE_VERSION' })
+    await assert.rejects(service.preview('s', id, version, 'draft'), { code: 'STALE_VERSION' })
+    await assert.rejects(service.save('s', id, version, 'draft'), { code: 'STALE_VERSION' })
+  }
+  assert.deepEqual(state.guards, [])
+  assert.equal(await readFile(path, 'utf8'), original)
+})
+
+test('版本采样滞后时仍检查读取前后和发布后的实际文件长度，不重复写入', async t => {
+  const { service, state, ctx } = await fixture(t)
+  const { id, path } = (await service.list('s')).files[2]
+  await writeFile(path, 'base')
+  let sampled = await metadata(path)
+  ctx.fs.stat = async () => sampled
+  ctx.fs.readBytes = async () => {
+    const bytes = await readFile(path)
+    await writeFile(path, 'changed after read')
+    return bytes
+  }
+  await assert.rejects(service.save('s', id, sampled.version, 'mine'), { code: 'STALE_VERSION' })
+  assert.equal(state.guards.length, 0)
+  sampled = await metadata(path)
+  const write = ctx.fs.writeBytes
+  ctx.fs.writeBytes = async (...args) => {
+    const result = await write(...args)
+    sampled = await metadata(path)
+    return result
+  }
+  ctx.fs.readBytes = async () => {
+    const bytes = await readFile(path)
+    if (state.guards.length) await writeFile(path, 'external')
+    return bytes
+  }
+  await assert.rejects(service.save('s', id, sampled.version, 'mine'), { code: 'STALE_VERSION' })
+  assert.equal(state.guards.length, 1)
+  assert.equal(await readFile(path, 'utf8'), 'external')
+})
+
 test('读取期间变化以及发布时的并发创建、覆盖均报冲突，不覆盖新内容', async t => {
   const { service, ctx, state } = await fixture(t)
   const file = (await service.list('s')).files[2]
@@ -340,7 +387,7 @@ test('通过所有者接口加载共享文件，预览前后失联保留草稿�
     assert.ok(reply.ok, reply.error?.code)
     return JSON.parse(JSON.stringify(reply.value))
   }
-  const local = await call('list', { sessionId: 's' })
+  const local = checkedListing(await call('list', { sessionId: 's' }))
   let listing = { ...local, workspaces: projectIndex((await call('projectIndex', {})).workspaces, 1) }
   async function probe(workspaceIds, retry = false) {
     const request = { workspaceIds, retry }
@@ -373,6 +420,7 @@ test('通过所有者接口加载共享文件，预览前后失联保留草稿�
   const ready = acceptPreview(reviewStamp(view(), shelf), view(), shelf, fresh)
   assert.equal(checkedAction(ready.checked, { ...view(), ...ready, mode: 'diff' }, shelf), 'save')
   const { value } = await commitDraft(ready.doc, 's', call)
+  assert.ok(validFileSnapshot(value))
   listing = updateFileStatus(listing, value)
   assert.equal(state.guards.length, 1)
   assert.equal(await readFile(path, 'utf8'), '\uFEFF新稿🌲\r\n第二行\n')

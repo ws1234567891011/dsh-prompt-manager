@@ -133,7 +133,8 @@ test('外部新建或删除时仍能读取对比；空文件创建和清空原�
 
 test('采用版本的重读期间若手动合并变化，旧确认不能清除已暂存的选择', async () => {
   const { view, shelf, check, preview } = fileCase()
-  const { doc } = view, latest = { ...doc.file, version: '2', text: '其他人保存' }
+  const { doc } = view, text = '其他人保存'
+  const latest = { ...doc.file, version: '2', text, size: Buffer.byteLength(text), format: fileFormat(text) }
   const live = { ...view, latest }
   shelf.pause(doc, latest, { choices: ['latest'] })
   const stamp = reviewStamp(live, shelf)

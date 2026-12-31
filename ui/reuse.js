@@ -2,6 +2,7 @@ import { MAX_FILE_BYTES } from '../lib/format.js'
 import { fileInsights } from './insights.js'
 import { changed, compare, fileDoc, fileEndpoint, fileTarget, pathKey, projectGroups, targetIssue } from './model.js'
 import { textPages } from './paging.js'
+import { matchesEntry, sameEntry, sameVersion, validFileSnapshot, validVersion } from './snapshots.js'
 
 export const reuseLabels = {
   reuse: ['对比复用', 'Compare & reuse'],
@@ -40,8 +41,6 @@ export const reuseLabels = {
   reuseNote: ['只修改目标草稿。可在此撤销上一次复用，返回编辑后再检查和保存。', 'Only the target draft changes. Undo the last reuse here, or return to the editor to review and save.'],
   reuseReturn: ['返回编辑', 'Back to editor'],
 }
-
-const matches = (a, b) => a.id === b.id && a.workspaceId === b.workspaceId && a.scope === b.scope && a.path === b.path
 
 // Workspace-specific IDs can refer to the same shared ancestor on disk.
 export function sameFile(a, b) {
@@ -85,7 +84,7 @@ export function reuseTargetIssue(doc, listing, sessionId) {
   const { file } = doc
   const group = file.workspaceId ? listing.workspaces.find(g => g.workspaceId === file.workspaceId) : listing
   if (file.scope === 'project' && (group?.projectIssue || (!file.workspaceId && !sessionId))) return 'INVALID_FILE'
-  const entry = group?.files.find(item => matches(item, file))
+  const entry = group?.files.find(item => sameEntry(item, file))
   if (!entry || entry.status === 'unavailable') return 'INVALID_FILE'
   return entry.status === (file.version === null ? 'missing' : 'exists') ? null : 'STALE_VERSION'
 }
@@ -113,17 +112,16 @@ export function createReuseReader() {
       const groups = reuseGroups(listing, sessionId, groupKey)
       const file = groups.filter(group => groupKey === undefined || groupKey === group.key)
         .flatMap(group => group.files).find(item => item.id === id)
-      if (!file || (preview && !matches(preview, file))) return { error: 'reuseLost' }
+      if (!file || (preview && !matchesEntry(file, preview))) return { error: 'reuseLost' }
       if (sameFile(doc.file, file)) return { error: 'reuseSame' }
       try {
         const value = await call(fileEndpoint('read', file), fileTarget(file, sessionId))
         if (sequence !== ticket) return null
-        if (!value || !matches(value, file) || value.status !== 'exists' || typeof value.version !== 'string' || !value.version) {
+        if (!value || !matchesEntry(file, value) || value.status !== 'exists' || !validVersion(value.version)) {
           return { error: 'reuseLost' }
         }
-        if (preview && (value.version !== preview.version || value.text !== preview.text)) return { error: 'reuseChanged' }
-        const error = textIssue(value.text)
-        return error ? { error } : { file: value }
+        if (preview && !sameVersion(value, preview)) return { error: 'reuseChanged' }
+        return validFileSnapshot(value) ? { file: value } : { error: 'SNAPSHOT_INVALID' }
       } catch (err) {
         if (sequence !== ticket) return null
         const known = ['INVALID_FILE', 'UNSAFE_PATH', 'NOT_FILE', 'TOO_LARGE', 'INVALID_TEXT', 'ACCESS_DENIED', 'FILE_ACCESS_DENIED', 'IO_ERROR', 'CANCELLED']

@@ -18,6 +18,7 @@ const labels = {
   reviewShortcut: ['Ctrl / ⌘ + S 仅检查，不会保存。', 'Ctrl / ⌘ + S reviews changes only. It never saves.'],
   reviewReady: ['检查完成。请核对更改，确认后点击「{action}」。', 'Review the changes, then select “{action}” to confirm.'],
   PREVIEW_MISMATCH: ['检查结果不完整或与草稿不符。原稿已保留，请重新检查。', 'The review was incomplete or did not match your draft. Your draft is intact. Review again.'],
+  SNAPSHOT_INVALID: ['读取结果不完整，或同一版本的内容不一致。未替换草稿或合并选择。请在面板内重试或刷新。', 'The response was incomplete or inconsistent with the same version. Your draft and merge choices were not replaced. Retry or refresh within this panel.'],
   reviewExpired: ['保存目标已变化，草稿已保留。请核对目标并重新检查。', 'The save target changed. Your draft is intact. Verify the target and review again.'],
   remoteFile: ['当前是远程会话。可查看本机文件、编辑草稿和对比内容；请切到有权限的本机会话，重新检查后保存。', 'This session is remote. You can view local files, edit drafts and compare changes. Switch to an authorized local session and review again to save.'],
   hitGone: ['文件或草稿已变更，无法确定原匹配位置，请重新搜索。', 'The file or draft changed and the match is no longer clear. Search again.'],

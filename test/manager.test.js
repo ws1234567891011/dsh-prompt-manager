@@ -132,6 +132,59 @@ test('规则存储未发布新版本时不更新生效内容，也不返回虚�
   assert.equal(domain.global.get().revision, 0)
 })
 
+test('存储写入后首次读回异常：仅在下一次有效读取时同步提示段，不重写', async () => {
+  const { call, domain, manager, log } = setup()
+  const get = domain.global.get
+  let first = true
+  domain.global.get = () => {
+    const value = get()
+    if (value.revision && first) { first = false; throw Error('private storage message') }
+    return value
+  }
+  const result = await call('saveRules', full)
+  assert.equal(result.error.code, 'STORAGE_FAILED')
+  assert.doesNotMatch(JSON.stringify(result), /private/)
+  assert.equal(manager.prompt(), '')
+  const listing = (await call('list', { sessionId })).value
+  assert.equal(listing.revision, 1)
+  assert.deepEqual(listing.rules, full.rules)
+  assert.equal(manager.prompt(), '规则 {{cwd}}\n\ntwo\nlines')
+  assert.equal((await call('previewRules', { ...full, revision: 1 })).value.before, manager.prompt())
+  assert.deepEqual(log, ['set'])
+})
+
+test('存储篡改传入对象、返回无效规则或回退版本，不能伪造成功或覆盖已核验提示段', async () => {
+  for (const mutate of [next => { next.rules[0].text = 'mutated' }, next => { next.rules[0].name += ' ' },
+    next => { next.rules.push(next.rules[0]) }, next => { next.rules[0].enabled = 1 }, next => { next.revision++ }]) {
+    const { call, domain, manager } = setup()
+    const input = structuredClone(full)
+    domain.global.set = async value => { mutate(value); domain.global.get = () => value }
+    assert.equal((await call('saveRules', input)).error.code, 'STORAGE_FAILED')
+    assert.deepEqual(input, full)
+    assert.equal(manager.prompt(), '')
+  }
+  const { call, domain, manager, log } = setup()
+  assert.ok((await call('saveRules', full)).ok)
+  const previous = manager.prompt(), stored = domain.global.get()
+  stored.rules[0].text = 'changed without a new revision'
+  for (const wrong of [stored, full, { ...full, revision: -1 }, { ...full, revision: 2, rules: [null] }]) {
+    domain.global.get = () => wrong
+    assert.equal((await call('list', { sessionId })).error.code, 'STORAGE_FAILED')
+    assert.equal((await call('saveRules', full)).error.code, 'STORAGE_FAILED')
+    assert.equal(manager.prompt(), previous)
+  }
+  assert.deepEqual(log, ['set'])
+})
+
+test('修订号到达安全整数上限时仍可查询，不再写出无法验证的下一版本', async () => {
+  const { domain, call, log } = setup()
+  const revision = Number.MAX_SAFE_INTEGER
+  domain.global.get = () => ({ revision, rules: [] })
+  assert.equal((await call('list', { sessionId })).value.revision, revision)
+  assert.equal((await call('saveRules', { ...full, revision })).error.code, 'STORAGE_FAILED')
+  assert.deepEqual(log, [])
+})
+
 test('项目索引和按批元数据只面向所有者，不对工具和访客开放', async () => {
   const { files, manager, call, run } = setup()
   files.indexProjects = () => [{ workspaceId: 'w', title: 'W', path: '/w' }]

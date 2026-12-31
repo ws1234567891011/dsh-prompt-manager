@@ -5,7 +5,8 @@ import { Button, Difference, FileEditor, Icon, Library, PromptPreview, RuleEdito
 import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
 import { reviewProposal } from './proposals.js'
-import { canResumeEntry, createDrafts, guardDrafts, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
+import { checkedListing } from './snapshots.js'
+import { canResumeEntry, createDrafts, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
 import { Merge } from './Merge.jsx'
 import { mergeDecision } from './merge.js'
 import { applyGroups, beginGroups, fetchBatch, invalidateProjects, projectBatches, projectIndex, sharedBy } from './navigation.js'
@@ -115,7 +116,8 @@ function Page({ t, useSessions, call, memory }) {
   // A late response from the previous session must never become the new editing target.
   async function run(task, accept, status = 'loading', onFailure) {
     const ticket = ++sequence.current
-    if (mode === 'reuse') setMode('edit')
+    // Keep Reuse mounted until a different document is actually accepted.
+    // Its undo can be the only remaining copy of an unsaved draft.
     setChecked(null); setBusy(status); setNotice(null); setRequestError(null)
     if (!onFailure) { setError(null); setValidation(null) }
     try {
@@ -161,11 +163,12 @@ function Page({ t, useSessions, call, memory }) {
     return probeProjects([id], registry.current, true)
   }
   function load(active = shelf.last(), focus = !!active) {
-    return run(() => call('list', { sessionId }), data => {
-      setListing({ ...data, workspaces: [], indexPending: true })
+    return run(() => call('list', { sessionId }), result => {
+      const data = checkedListing(result, listing)
       const next = listingTarget(shelf, data, active)
+      setListing({ ...data, workspaces: [], indexPending: true })
       void populate(data, next.file?.workspaceId)
-      show(next, 'edit', focus)
+      show(next, keepReuse(mode, doc, next) ? 'reuse' : 'edit', focus)
       if (!next.file) setError(shelf.issue(next, data))
       else if (next.file.workspaceId || !targetIssue(next, data, sessionId)) {
         if (changed(next)) verifyFile(next)
@@ -236,6 +239,7 @@ function Page({ t, useSessions, call, memory }) {
     setChecked(null)
     return run(() => openEntry(shelf, file, sessionId, call), ({ value, next, issue: stale }) => {
       setListing(current => updateFileStatus(current, value))
+      if (refresh && !stale && keepReuse(mode, doc, next) && !shelf.get(next)) return
       if (!show(next, 'edit', focus)) return
       if (stale) setError(stale)
       if (!search) return
@@ -276,12 +280,13 @@ function Page({ t, useSessions, call, memory }) {
   }
   function compareLatest() {
     const stamp = reviewStamp(view, shelf)
-    if (!stamp) { setError('reviewExpired'); return }
+    if (!stamp) { setRequestError({ code: 'reviewExpired' }); return }
     run(() => readComparison(doc, sessionId, call), value => {
       if (!currentReview(stamp, live.current, shelf)) throw { code: 'reviewExpired' }
+      setError(null); setValidation(null)
       setLatest(value); setMode('diff'); setChecked(null); setInEditor(true)
       setListing(current => isRule ? { ...current, ...value } : updateFileStatus(current, value))
-    })
+    }, 'loading', code => setRequestError({ code }))
   }
   const blockAdopt = !!issue || error === 'mergeAdvanced'
   function acceptLatest(merged) {
@@ -304,7 +309,7 @@ function Page({ t, useSessions, call, memory }) {
         setListing(current => isRule ? { ...current, ...fresh } : updateFileStatus(current, fresh))
         show(next)
         if (merged) setNotice('mergeAdopted')
-      })
+      }, 'loading', code => code === 'mergeAdvanced' ? setError(code) : setRequestError({ code }))
     }, false, stamp)
   }
   function dismiss(suggestion) {
@@ -418,7 +423,7 @@ function Page({ t, useSessions, call, memory }) {
               <button type="button" key={tab} aria-pressed={mode === tab} onClick={() => switchTab(tab)}>{t(tab)}</button>)}
           </div>}
           {latest ? <Merge {...{ doc, latest, t, shelf, blockAdopt }} onAccept={acceptLatest}/>
-            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update }} onClose={() => {
+            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update, busy, conflict }} onClose={() => {
               returnToText.current = true; setMode('edit')
             }}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>

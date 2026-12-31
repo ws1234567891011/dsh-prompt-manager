@@ -3,15 +3,17 @@ import assert from 'node:assert/strict'
 import { fileFormat, MAX_FILE_BYTES } from '../lib/format.js'
 import { fileDoc, payload } from '../ui/model.js'
 import { reviewProblem } from '../ui/review.js'
-import { createDrafts, MAX_DRAFTS } from '../ui/drafts.js'
+import { createDrafts, keepReuse, listingTarget, MAX_DRAFTS, openEntry } from '../ui/drafts.js'
 import { sourceKey, createReuseReader, reuseChange, reuseDifference, reuseGroups, reuseLabels, reusePages,
   reusePlan, reuseStatus, reuseTargetIssue, sameFile, undoReuse } from '../ui/reuse.js'
 
+const readResult = (entry, text, version = 'v') => ({ ...entry, text, version, size: Buffer.byteLength(text), format: fileFormat(text) })
+
 function fixture() {
-  const target = { id: 'a', workspaceId: 'A', path: 'D:\\repo\\AGENTS.md', scope: 'project', status: 'exists' }
-  const source = { ...target, id: 'b', workspaceId: 'B', path: 'D:\\other\\AGENTS.md' }
-  const local = { id: 'c', path: 'D:\\work\\CLAUDE.md', scope: 'project', status: 'exists' }
-  const global = { id: 'g', path: 'D:\\.agents\\AGENTS.md', scope: 'global', status: 'exists' }
+  const target = { id: 'a', workspaceId: 'A', name: 'AGENTS.md', directory: 'D:\\repo', path: 'D:\\repo\\AGENTS.md', scope: 'project', status: 'exists' }
+  const source = { ...target, id: 'b', workspaceId: 'B', directory: 'D:\\other', path: 'D:\\other\\AGENTS.md' }
+  const local = { id: 'c', name: 'CLAUDE.md', directory: 'D:\\work', path: 'D:\\work\\CLAUDE.md', scope: 'project', status: 'exists' }
+  const global = { id: 'g', name: 'AGENTS.md', directory: 'D:\\.agents', path: 'D:\\.agents\\AGENTS.md', scope: 'global', status: 'exists' }
   const shared = { ...target, id: 'shared', workspaceId: 'B', path: 'd:/REPO/agents.md' }
   const files = [global, local, { ...local, id: 'missing', status: 'missing' }]
   const workspaces = [
@@ -22,7 +24,7 @@ function fixture() {
   ]
   const listing = { cwd: 'D:\\work', workspaces, files }
   const doc = { ...fileDoc({ ...target, version: 'base', text: 'saved' }, 's'), text: '草稿', proposal: 'token' }
-  const value = { ...source, text: '来源\n', version: 'v' }
+  const value = readResult(source, '来源\n')
   return { doc, listing, sessionId: 's', local, global, value, shared }
 }
 
@@ -57,7 +59,7 @@ test('只有只读 RPC；工作区和会话选择器不混用，不向服务发�
   const data = fixture()
   const reader = createReuseReader(), calls = []
   for (const file of [data.value, data.local, data.global]) {
-    const result = { ...file, text: 'ok', version: 'v' }
+    const result = readResult(file, 'ok')
     const call = (...args) => { calls.push(args); return result }
     assert.deepEqual(await reader.read({ ...data, call }, file.id), { file: result })
   }
@@ -82,6 +84,26 @@ test('合入前要求来源 ID、路径、版本和正文全部匹配；失败�
   assert.deepEqual(await verify(() => { throw { code: 'ACCESS_DENIED' } }), { error: 'ACCESS_DENIED' })
   assert.deepEqual(await verify(() => { throw { code: 'FILE_ACCESS_DENIED' } }), { error: 'FILE_ACCESS_DENIED' })
   assert.deepEqual(await verify(() => { throw new Error('secret') }), { error: 'INTERNAL' })
+})
+
+test('来源格式不完整时不预览，确认时同文同版本但原始字节改变也不能复用', async () => {
+  const data = fixture(), reader = createReuseReader(), { value, doc } = data
+  const before = structuredClone(doc)
+  const read = (patch, preview) => reader.read({ ...data, call: async () => ({ ...value, ...patch }) }, value.id, preview)
+  for (const patch of [{ size: undefined }, { size: value.size - 1 }, { format: null }, { text: '来源\r' },
+    { format: { ...value.format, finalNewline: false } }, { format: { ...value.format, mixed: '?' } }]) {
+    assert.deepEqual(await read(patch), { error: 'SNAPSHOT_INVALID' })
+    assert.ok((await read(patch, value)).error)
+  }
+  for (const raw of ['来源\r', '来源\r\n', '\uFEFF来源\n']) {
+    const patch = { size: Buffer.byteLength(raw), format: fileFormat(raw) }
+    assert.equal((await read(patch)).file.text, value.text)
+    assert.deepEqual(await read(patch, value), { error: 'reuseChanged' })
+  }
+  for (const patch of [{ name: 'CLAUDE.md' }, { directory: 'D:\\elsewhere' }, { version: 'v\0' }]) {
+    assert.deepEqual(await read(patch), { error: 'reuseLost' })
+  }
+  assert.deepEqual(doc, before)
 })
 
 test('快速切换、关页、失效选择都取消旧请求；迟到响应和迟到异常均被忽略', async () => {
@@ -167,6 +189,30 @@ test('复用还原至上次读取的原文时，清除未保存提示，撤销�
   }
 })
 
+test('复用恢复原文后刷新同一入口或读取另一文件失败，仍能撤销；新版本和其他会话不能继承撤销', async () => {
+  const { doc, value, listing } = fixture(), shelf = createDrafts()
+  const before = { ...doc, file: readResult(doc.file, doc.file.text, 'base') }
+  const change = reuseChange(before, { ...value, text: before.file.text }, 'replace', true)
+  const active = change.after
+  shelf.track(before); shelf.track(active)
+  assert.equal(shelf.get(active), undefined)
+  await assert.rejects(openEntry(shelf, value, 's', async () => { throw Error('offline') }), /offline/)
+  assert.equal(listingTarget(shelf, listing, active), active)
+  const { next } = await openEntry(shelf, active.file, 's', async () => structuredClone(active.file))
+  assert.notEqual(next, active)
+  assert.equal(keepReuse('reuse', active, next), true)
+  assert.equal(keepReuse('edit', active, next), false)
+  assert.equal(undoReuse(active, change), before)
+  for (const patch of [{ sessionId: 'other' }, { editing: false }, { text: 'edited' }, { proposal: 'other' },
+    ...[{ id: 'other' }, { workspaceId: 'other' }, { version: 'new' }, { path: '/other' },
+      { size: 8, format: fileFormat('\uFEFFsaved') }].map(fields => ({ file: { ...next.file, ...fields } }))]) {
+    assert.equal(keepReuse('reuse', active, { ...next, ...patch }), false)
+  }
+  const dirty = reuseChange(before, value, 'append').after
+  shelf.track(dirty)
+  assert.equal(keepReuse('reuse', dirty, listingTarget(shelf, listing, dirty)), true)
+})
+
 test('按 UTF-8 字节拦截过大来源和超限追加，允许独立替换，拒绝无效字符', () => {
   const { doc, value } = fixture()
   const full = { ...value, text: '🚀'.repeat(262144) }
@@ -243,7 +289,7 @@ test('当前项目登记信息加载中或失败时，已有的会话入口仍�
     assert.deepEqual(rows[0].files, [local])
     assert.equal(reuseGroups(data, null).some(row => row.current), false)
     const calls = []
-    const call = (...args) => { calls.push(args); return { ...local, version: 'v', text: 'ok' } }
+    const call = (...args) => { calls.push(args); return readResult(local, 'ok') }
     assert.equal((await reader.read({ doc, listing: data, sessionId, call }, local.id)).file.text, 'ok')
     assert.deepEqual(calls, [['readFile', { sessionId, id: local.id }]])
   }
@@ -257,7 +303,7 @@ test('索引、分批探测和重试不打断已选会话来源；切换至登�
   const stages = [null, { pending: true }, { projectIssue: 'unavailable' }, { pending: true }, { files: [registered] }]
     .map(state => ({ ...listing, indexPending: !state, workspaces: state ? [{ ...workspace, ...state }] : [] }))
   const reader = createReuseReader(), calls = []
-  const call = (...args) => { calls.push(args); return { ...local, text: 'local', version: '1' } }
+  const call = (...args) => { calls.push(args); return readResult(local, 'local', '1') }
   const groupKey = reuseGroups(stages[0], sessionId).find(g => g.current).key
   let preview
   for (const data of stages) {

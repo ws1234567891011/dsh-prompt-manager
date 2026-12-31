@@ -1,4 +1,5 @@
-import { sameRules } from '../lib/shared.js'
+import { exactRules, validRuleSnapshot } from '../lib/shared.js'
+import { ruleSnapshot, sameEntry, validVersion } from './snapshots.js'
 import { fileEndpoint, fileTarget, matchesStoredFile, payload } from './model.js'
 
 const refusals = new Set(['STALE_RULES', 'STALE_VERSION', 'INVALID_FILE', 'ACCESS_DENIED', 'INVALID_REQUEST', 'INVALID_TEXT',
@@ -10,16 +11,16 @@ const refusals = new Set(['STALE_RULES', 'STALE_VERSION', 'INVALID_FILE', 'ACCES
 function outcome(doc, value) {
   if (!value || typeof value !== 'object') return 'unknown'
   if (doc.kind === 'rules') {
-    if (!Number.isSafeInteger(value.revision) || value.revision < doc.revision || !Array.isArray(value.rules)) return 'unknown'
-    if (value.revision === doc.revision) return 'unchanged'
-    return sameRules(doc.rules, value.rules) ? 'match' : 'conflict'
+    if (!validRuleSnapshot(value) || value.revision < doc.revision) return 'unknown'
+    if (value.revision === doc.revision) return exactRules(doc.base, value.rules) ? 'unchanged' : 'unknown'
+    return value.revision === doc.revision + 1 && exactRules(doc.rules, value.rules) ? 'match' : 'conflict'
   }
   const { file, text } = doc
-  if (value.id !== file.id || value.workspaceId !== file.workspaceId || value.path !== file.path || value.scope !== file.scope ||
-      typeof value.text !== 'string') return 'unknown'
+  if (!sameEntry(file, value) || typeof value.text !== 'string' || value.name !== file.name ||
+      value.directory !== file.directory || (value.workspaceTitle != null && typeof value.workspaceTitle !== 'string')) return 'unknown'
   if (value.version === file.version) return 'unchanged'
   if (value.version === null && value.status === 'missing') return 'conflict'
-  if (typeof value.version !== 'string' || !value.version || value.status !== 'exists' || !value.format) return 'unknown'
+  if (!validVersion(value.version) || value.status !== 'exists' || !value.format) return 'unknown'
   if (value.text !== text) return 'conflict'
   return matchesStoredFile(file, text, value) ? 'match' : 'conflict'
 }
@@ -33,7 +34,7 @@ export async function commitDraft(doc, sessionId, call) {
   let failure
   try {
     const value = await call(rules ? 'saveRules' : fileEndpoint('save', doc.file), input)
-    if (outcome(doc, value) === 'match') return { value, verified: false }
+    if (outcome(doc, value) === 'match') return { value: rules ? ruleSnapshot(value) : value, verified: false }
   } catch (error) {
     if (refusals.has(error?.code)) throw error
     failure = error?.code
@@ -43,7 +44,7 @@ export async function commitDraft(doc, sessionId, call) {
     fresh = rules ? await call('list', { sessionId }) : await call(fileEndpoint('read', doc.file), fileTarget(doc.file, sessionId))
     state = outcome(doc, fresh)
   } catch { throw { code: 'UNKNOWN_SAVE' } }
-  if (state === 'match') return { value: rules ? { rules: fresh.rules, revision: fresh.revision } : fresh, verified: true }
+  if (state === 'match') return { value: rules ? ruleSnapshot(fresh) : fresh, verified: true }
   if (state === 'conflict') throw { code: rules ? 'STALE_RULES' : 'STALE_VERSION' }
   if (state === 'unchanged' && rules && failure === 'STORAGE_FAILED') throw { code: failure }
   throw { code: 'UNKNOWN_SAVE' }

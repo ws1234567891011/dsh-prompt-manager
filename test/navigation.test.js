@@ -5,6 +5,7 @@ import { fileDoc, projectGroups, targetIssue, updateFileStatus } from '../ui/mod
 import { createDrafts, openEntry } from '../ui/drafts.js'
 import { planMerge, restoreMerge } from '../ui/merge.js'
 import { findProjects, scopeResult, searchScope } from '../ui/find.js'
+import { fileFormat } from '../lib/format.js'
 
 const file = { id: 'file', scope: 'project', path: '/repo/AGENTS.md', directory: '/repo', name: 'AGENTS.md', status: 'missing' }
 const group = id => ({ workspaceId: id, path: `/repo/${id}`, title: id, projectRoot: '/repo', files: [{ ...file, id, workspaceId: id }] })
@@ -126,10 +127,10 @@ test('混合失效仅取消已迁移的勾选，失联保留旧目录直至成�
 })
 test('主目录暂时失联后，重连原目录恢复手工合并，迁往新目录则隔离旧稿和勾选', async () => {
   const entry = (path, id) => ({ ...file, workspaceId: 'z', id, path: `${path}/AGENTS.md`, directory: path,
-    status: 'exists', size: 4, version: 'v1', text: 'base' })
+    status: 'exists', size: 4, version: 'v1', text: 'base', format: fileFormat('base') })
   const original = entry('/old', 'old-id')
   const draft = { ...fileDoc(original, 's'), text: 'mine' }
-  const latest = { ...original, version: 'v2', text: 'external' }
+  const latest = { ...original, version: 'v2', text: 'external', size: 8 }
   const shelf = createDrafts(), checked = new Map([['z', '/old']])
   shelf.track(draft)
   shelf.pause(draft, latest, { plan: planMerge(draft, latest), choices: [{ text: 'manual' }] })

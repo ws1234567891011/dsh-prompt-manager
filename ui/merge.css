@@ -17,14 +17,19 @@
 .dpm-merge-columns { display: grid; gap: 8px; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .dpm-merge-columns > div { min-width: 0; display: flex; flex-direction: column; gap: 6px; }
 .dpm-merge-columns h3 { display: flex; min-height: 32px; align-items: center; }
+.dpm-merge-rule { display: grid; gap: 4px; min-width: 0; grid-template-columns: minmax(0, 1fr); margin-block: 6px; }
+.dpm-merge-rule strong { overflow-wrap: anywhere; font-size: 12px; color: var(--ink); }
+.dpm-merge-rule + .dpm-merge-rule { border-top: 1px solid var(--border); padding-top: 8px; }
 .dpm-root .dpm-editor .dpm-merge pre { min-height: 3.6em; max-height: 32vh; flex: auto; padding: 8px; font-size: 12px; }
 .dpm-root .dpm-editor .dpm-merge-item pre { max-height: 20vh; }
 .dpm-root .dpm-merge-item > :is(button,textarea) { margin-top: 8px; }
 .dpm-root .dpm-merge-item textarea { resize: vertical; height: 24vh; }
 .dpm-root .dpm-merge-item button[aria-pressed=true] { border-color: var(--brand); color: var(--brand); background: var(--accent); }
 .dpm-merge summary { padding-block: 6px; color: var(--brand); cursor: pointer; }
-@container dpm-merge (max-width: 480px) {
+@container dpm-merge (max-width: 620px) {
   .dpm-merge-columns { grid-template-columns: minmax(0, 1fr); }
+}
+@container dpm-merge (max-width: 480px) {
   .dpm-merge-footer .dpm-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dpm-merge-footer .dpm-button:first-child { margin: 0; }
   .dpm-merge-footer .dpm-button:last-child { grid-column: 1/-1; }

@@ -361,6 +361,134 @@ test('慢预览不得覆盖较新的建议，已忽略的建议也不能被迟�
   }
 })
 
+test('保存后只移除旧建议，手动忽略仍会取消同会话正在预览的新建议', async () => {
+  for (const action of ['retireSuggestion', 'dismiss']) {
+    const { files, manager, call, log } = setup()
+    const { token } = await manager.propose(sessionId, 'rules', full)
+    const preview = Promise.withResolvers()
+    files.preview = () => preview.promise
+    const later = manager.propose(sessionId, 'file', { id: file.id, version: file.version, text: 'next' })
+    if (action === 'retireSuggestion') assert.equal((await call('saveRules', full)).value.revision, 1)
+    assert.deepEqual(await call(action, { sessionId, token }), { ok: true, value: null })
+    assert.equal((await manager.query.list({ sessionId })).suggestion, null)
+    preview.resolve({ before: file.text, after: 'next' })
+    if (action === 'dismiss') {
+      await assert.rejects(later, { code: 'STALE_PROPOSAL' })
+      assert.equal((await manager.query.list({ sessionId })).suggestion, null)
+      assert.deepEqual(log, [])
+    } else {
+      const next = await later
+      assert.equal((await manager.query.list({ sessionId })).suggestion.token, next.token)
+      assert.equal((await call('suggestion', { sessionId, token: next.token })).value.text, 'next')
+      assert.deepEqual(log, ['set'])
+    }
+  }
+})
+
+test('新建议已就绪时，迟到的保存清理不能移除它；清理后不能再读回原建议', async () => {
+  const { files, manager, call } = setup()
+  const old = await manager.propose(sessionId, 'rules', full)
+  assert.equal((await call('saveRules', full)).value.revision, 1)
+  const { token } = await manager.propose(sessionId, 'file', { id: file.id, version: file.version, text: 'next' })
+  assert.equal((await call('retireSuggestion', { sessionId, token: old.token })).error.code, 'STALE_PROPOSAL')
+  assert.equal((await manager.query.list({ sessionId })).suggestion.token, token)
+  const saved = await call('saveFile', { sessionId, id: file.id, version: file.version, text: 'next' })
+  assert.equal(saved.value.version, 'v2')
+  const read = Promise.withResolvers()
+  files.read = () => read.promise
+  const pending = call('suggestion', { sessionId, token })
+  assert.deepEqual(await call('retireSuggestion', { sessionId, token }), { ok: true, value: null })
+  read.resolve(saved.value)
+  assert.equal((await pending).error.code, 'STALE_PROPOSAL')
+  assert.equal((await call('retireSuggestion', { sessionId, token })).error.code, 'STALE_PROPOSAL')
+})
+
+test('保存后的建议清理仅限所有者，严格匹配会话和未过期令牌', async t => {
+  const clock = t.mock.method(Date, 'now', () => 1000)
+  const { manager, call, run, log } = setup()
+  const { token } = await manager.propose(sessionId, 'rules', full)
+  const other = await manager.propose('session-b', 'rules', full)
+  const query = { sessionId, token }
+  assert.equal(manager.query.retireSuggestion, undefined)
+  await assert.rejects(run({ action: 'retireSuggestion' }), { code: 'INVALID_REQUEST' })
+  assert.equal((await call('retireSuggestion', query, { principal: { kind: 'guest' } })).error.code, 'ACCESS_DENIED')
+  for (const invalid of [{ sessionId }, { sessionId: null, token }, { sessionId, token: 'bad' }, { ...query, dismiss: true }]) {
+    assert.equal((await call('retireSuggestion', invalid)).error.code, 'INVALID_REQUEST')
+  }
+  assert.equal((await call('retireSuggestion', { sessionId: 'session-b', token })).error.code, 'STALE_PROPOSAL')
+  assert.deepEqual(await call('retireSuggestion', query), { ok: true, value: null })
+  assert.equal((await manager.query.list({ sessionId: 'session-b' })).suggestion.token, other.token)
+  clock.mock.mockImplementation(() => 1000 + 1800000)
+  assert.equal((await call('retireSuggestion', { sessionId: 'session-b', token: other.token })).error.code, 'STALE_PROPOSAL')
+  assert.deepEqual(log, [])
+})
+
+test('最终确认只回传令牌和剩余毫秒，不重读文件、不移除建议或取消后续预览', async t => {
+  let now = 1000
+  t.mock.method(Date, 'now', () => now)
+  const { files, manager, call, log } = setup()
+  const input = { id: file.id, version: file.version, text: 'draft' }
+  const { token } = await manager.propose(sessionId, 'file', input)
+  const query = { sessionId, token }
+  const preview = Promise.withResolvers()
+  files.preview = () => preview.promise
+  const later = manager.propose(sessionId, 'file', { ...input, text: 'next' })
+  files.read = () => assert.fail('unexpected read')
+  for (const remainingMs of [1800000, 1]) {
+    now = 1000 + 1800000 - remainingMs
+    assert.deepEqual(await call('confirmSuggestion', query), { ok: true, value: { token, remainingMs } })
+    assert.equal((await manager.query.list({ sessionId })).suggestion.token, token)
+  }
+  preview.resolve({ before: file.text, after: 'next' })
+  const next = await later
+  assert.equal((await call('confirmSuggestion', query)).error.code, 'STALE_PROPOSAL')
+  assert.equal((await manager.query.list({ sessionId })).suggestion.token, next.token)
+  assert.deepEqual(log, [])
+})
+
+test('最终确认不接受已忽略、保存后移除或原修订已变的规则建议', async () => {
+  const { manager, call } = setup()
+  for (const action of ['dismiss', 'retireSuggestion', 'saveRules']) {
+    const { token } = await manager.propose(sessionId, 'rules', full)
+    const query = { sessionId, token }
+    assert.equal((await call('confirmSuggestion', query)).value.token, token)
+    assert.ok((await call(action, action === 'saveRules' ? full : query)).ok)
+    assert.equal((await call('confirmSuggestion', query)).error.code, action === 'saveRules' ? 'STALE_RULES' : 'STALE_PROPOSAL')
+  }
+})
+
+test('最终确认严格校验所有者、会话和令牌，不允许自报剩余时长', async () => {
+  const { manager, call, run, log } = setup()
+  const { token } = await manager.propose(sessionId, 'rules', full)
+  const query = { sessionId, token }
+  assert.equal(manager.query.confirmSuggestion, undefined)
+  await assert.rejects(run({ action: 'confirmSuggestion' }), { code: 'INVALID_REQUEST' })
+  assert.equal((await call('confirmSuggestion', query, { principal: { kind: 'guest' } })).error.code, 'ACCESS_DENIED')
+  for (const invalid of [{ token }, { sessionId }, { sessionId: null, token }, { sessionId, token: 'bad' }, { ...query, remainingMs: 1 }]) {
+    assert.equal((await call('confirmSuggestion', invalid)).error.code, 'INVALID_REQUEST')
+  }
+  assert.equal((await call('confirmSuggestion', { sessionId: 'session-b', token })).error.code, 'STALE_PROPOSAL')
+  assert.deepEqual((await call('suggestion', query)).value.draft, full)
+  assert.deepEqual(log, [])
+})
+
+test('规则核验期间到期、剩余时间不足一毫秒或超过原有效期，最终确认均失败', async t => {
+  let now = 1000
+  t.mock.method(Date, 'now', () => now)
+  const { manager, call, domain } = setup()
+  const { token } = await manager.propose(sessionId, 'rules', full)
+  const query = { sessionId, token }
+  const expires = now + 1800000
+  for (now of [999, expires - 0.5]) {
+    assert.equal((await call('confirmSuggestion', query)).error.code, 'STALE_PROPOSAL')
+  }
+  now = expires - 1
+  const get = domain.global.get
+  domain.global.get = () => { now = expires; return get() }
+  assert.equal((await call('confirmSuggestion', query)).error.code, 'STALE_PROPOSAL')
+  assert.equal((await call('confirmSuggestion', query)).error.code, 'STALE_PROPOSAL')
+})
+
 test('停用插件取消排队请求，等待已进入文件层的写操作结束', async () => {
   const { files, domain, log } = setup()
   const ac = new AbortController(), started = Promise.withResolvers(), finish = Promise.withResolvers()

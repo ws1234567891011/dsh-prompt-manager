@@ -1,7 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { fileFormat } from '../lib/format.js'
-import { createDrafts, keepReuse, openEntry, readComparison, reloadComparison } from '../ui/drafts.js'
+import { createDrafts, keepReuse, listingTarget, openEntry, readComparison, reloadComparison,
+  reuseExitPlan, reuseReadGuard } from '../ui/drafts.js'
+import { onlyReuseUndo } from '../ui/proposals.js'
 import { locateHit } from '../ui/find.js'
 import { planMerge, restoreMerge } from '../ui/merge.js'
 import { fileDoc, payload } from '../ui/model.js'
@@ -94,6 +96,105 @@ test('复用回原文或撤销后，标题描述原失败，重试动作跟随�
     { action: 'verify', doc: draft, label: 'refreshFailed', reason: 'IO_ERROR' })
   assert.equal(fileReadPlan(restored, row, refresh).action, 'verify')
   assert.equal(retryReadPlan(restored, { file: row, code: 'IO_ERROR' }).label, 'openFailed')
+})
+
+test('唯一撤销点遇变版刷新、重试和搜索时留在原基准，只有明确返回后才接受新内容', async () => {
+  for (const fresh of [newer, { ...base, version: 'v2', text: 'else' },
+    { ...base, version: 'v2', size: 7, format: fileFormat('\uFEFFbase') },
+    { ...row, version: null, status: 'missing', size: undefined, text: '', format: fileFormat('') }]) {
+    const shelf = createDrafts(), change = reuseChange(draft, source, 'replace', true), active = change.after
+    shelf.track(draft); shelf.track(active)
+    const guard = onlyReuseUndo(active, change)
+    assert.equal(guard, true)
+    const { next, issue, value } = await openEntry(shelf, active.file, 's', async () => fresh)
+    assert.equal(issue, null) // Clean on the shelf, but not safe to remount.
+    for (const intent of ['refresh', 'open']) assert.equal(reuseReadGuard('reuse', active, next, guard, intent), 'reuseVersionChanged')
+    const other = { file: source, code: 'IO_ERROR' }
+    assert.deepEqual(readErrors(active, { active: failed, request: other }, null, value), { active: null, request: other })
+    assert.equal(reuseReadGuard('reuse', active, next, guard, 'leaveReuse'), null)
+    assert.equal(reuseReadGuard('reuse', active, next, false, 'refresh'), null)
+    const original = undoReuse(active, change)
+    assert.equal(original, draft)
+    assert.equal(shelf.issue(original, value), 'STALE_VERSION')
+    assert.equal(payload(original).version, 'v1')
+    assert.equal(next.file, fresh)
+  }
+})
+
+test('同版只在刷新时留用原对象；同路径搜索和别名跳转不消耗唯一撤销点', () => {
+  const current = reuseChange(draft, source, 'replace', true).after
+  const same = fileDoc(structuredClone(base), 's')
+  assert.equal(reuseReadGuard('reuse', current, same, true, 'refresh'), null)
+  assert.ok(keepReuse('reuse', current, same))
+  assert.equal(reuseReadGuard('reuse', current, same, true, 'open'), 'reuseOpenUndo')
+  const alias = fileDoc({ ...base, id: 'alias', workspaceId: 'w' }, 's')
+  for (const intent of ['open', 'refresh']) assert.equal(reuseReadGuard('reuse', current, alias, true, intent), 'reuseOpenUndo')
+  for (const other of [fileDoc(source, 's'), fileDoc(base, 'old')]) {
+    assert.equal(reuseReadGuard('reuse', current, other, true, 'open'), null)
+  }
+  assert.equal(reuseReadGuard('edit', current, same, true, 'open'), null)
+})
+
+test('同路径别名读到变版或删除时优先提示版本变化，撤销仍绑定原入口和旧基准', async () => {
+  const shelf = createDrafts(), change = reuseChange(draft, source, 'replace', true), active = change.after
+  shelf.track(draft); shelf.track(active)
+  const alias = { ...row, id: 'alias', workspaceId: 'w' }
+  for (const fresh of [newer, { ...base, version: 'v2', text: 'else' }, { ...base, version: 'v2' },
+    { ...row, version: null, status: 'missing', size: undefined, text: '', format: fileFormat('') }]) {
+    const { next } = await openEntry(shelf, alias, 's', async () => ({ ...fresh, id: alias.id, workspaceId: alias.workspaceId }))
+    for (const intent of ['open', 'refresh']) {
+      assert.equal(reuseReadGuard('reuse', active, next, onlyReuseUndo(active, change), intent), 'reuseVersionChanged')
+    }
+    assert.deepEqual(payload(undoReuse(active, change)), { sessionId: 's', id: 'a', version: 'v1', text: 'mine' })
+  }
+})
+
+test('只有明确返回编辑才放弃唯一撤销点；普通页签、重选复用和无待保护草稿分别处理', () => {
+  for (const changed of [false, true]) {
+    assert.equal(reuseExitPlan('edit', true, changed), 'protect')
+    assert.equal(reuseExitPlan('edit', true, changed, false), 'protect')
+    assert.equal(reuseExitPlan('edit', true, changed, true), changed ? 'reload' : 'switch')
+    for (const explicit of [false, true]) {
+      assert.equal(reuseExitPlan('diff', true, changed, explicit), 'protect')
+      assert.equal(reuseExitPlan('reuse', true, changed, explicit), 'switch')
+      for (const tab of ['edit', 'diff', 'reuse']) assert.equal(reuseExitPlan(tab, false, changed, explicit), 'switch')
+    }
+  }
+})
+
+test('列表失去原入口仍保留唯一撤销点，不依赖草稿架或新读取结果', () => {
+  const shelf = createDrafts(), change = reuseChange(draft, source, 'replace', true), active = change.after
+  shelf.track(draft); shelf.track(active)
+  const listing = { files: [source], workspaces: [] }
+  const current = listingTarget(shelf, listing, active)
+  assert.equal(shelf.entries.size, 0)
+  assert.equal(retryScope(current.file, listing), 'refresh')
+  assert.equal(current, active)
+  assert.equal(onlyReuseUndo(current, change), true)
+  assert.equal(undoReuse(current, change), draft)
+})
+
+test('暂缓跳转和返回重读失败都保留另一文件的重试，撤销后重新核对的是原草稿', async () => {
+  const shelf = createDrafts(), change = reuseChange(draft, source, 'replace', true), current = change.after
+  const request = { file: source, code: 'IO_ERROR' }
+  const operation = { code: reuseReadGuard('reuse', current, clean, onlyReuseUndo(current, change), 'open') }
+  assert.equal(operation.code, 'reuseOpenUndo')
+  const paused = readErrors(current, { active: failed, request }, operation, base)
+  assert.deepEqual(paused, { active: null, request, operation })
+  const { next, value } = await openEntry(shelf, current.file, 's', async () => newer)
+  const onlyUndo = onlyReuseUndo(current, change)
+  const guard = reuseReadGuard('reuse', current, next, onlyUndo, 'refresh')
+  assert.equal(reuseExitPlan('edit', onlyUndo, guard === 'reuseVersionChanged', true), 'reload')
+  const refreshed = readErrors(current, paused, null, value)
+  assert.deepEqual(refreshed, { active: null, request })
+  await assert.rejects(openEntry(shelf, current.file, 's', async () => { throw { code: 'IO_ERROR' } }), { code: 'IO_ERROR' })
+  const refresh = { file: current.file, refresh: true, code: 'IO_ERROR' }
+  const errors = readErrors(current, refreshed, refresh)
+  assert.deepEqual(errors, { active: refresh, request })
+  const restored = undoReuse(current, change)
+  assert.equal(restored, draft)
+  assert.equal(retryReadPlan(restored, errors.active).doc, draft)
+  assert.equal(retryReadPlan(restored, errors.request).file, source)
 })
 
 test('新建空稿和清空原文都是编辑；核对保留复用撤销所需的对象身份', () => {

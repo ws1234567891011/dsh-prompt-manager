@@ -39,9 +39,13 @@ export const reuseLabels = {
   reuseAlreadyAppended: ['此版本的来源文件已追加到当前草稿。', 'This version of the source file is already in the draft.'],
   reuseReplaceDone: ['已替换目标草稿，尚未保存。', 'Replaced the target draft. Not saved.'],
   reuseRestored: ['已恢复为上次读取的内容，无需保存。离开此页前可撤销。', 'Restored the last read version. No save is needed. You can undo before leaving this page.'],
+  reuseVersionChanged: ['文件已在别处更改，未替换当前内容。点「撤销上次复用」找回原草稿并对比新版；点「返回编辑」重新读取，读取成功后将放弃撤销。', 'The file changed elsewhere. Undo last reuse to recover your draft and compare, or choose Back to editor to reload. A successful reload discards undo.'],
+  reuseOpenUndo: ['暂未跳转。点「撤销上次复用」保留原草稿，或点「返回编辑」放弃撤销，然后再打开该项。', 'Navigation paused. Undo last reuse to keep your draft, or choose Back to editor to discard undo. Then open this item again.'],
+  reuseEntryUndo: ['原入口暂不可用，未替换当前内容。请先点「撤销上次复用」找回草稿，再从可用入口打开同一路径。', 'The original entry is unavailable. Nothing was replaced. Undo last reuse to recover your draft, then reopen the same path from an available entry.'],
   reuseUndo: ['撤销上次复用', 'Undo last reuse'], reuseUndone: ['已还原复用前的草稿。', 'Previous draft restored.'],
   reuseNote: ['只修改目标草稿。可在此撤销上一次复用，返回编辑后再检查和保存。', 'Only the target draft changes. Undo the last reuse here, or return to the editor to review and save.'],
   reuseReturn: ['返回编辑', 'Back to editor'],
+  returnToReuse: ['返回复用', 'Back to reuse'],
 }
 
 // Workspace-specific IDs can refer to the same shared ancestor on disk.

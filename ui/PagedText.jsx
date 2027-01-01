@@ -1,9 +1,13 @@
 import React, { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { pageBlank, pageText, textPages } from './paging.js'
+import { ruleMarks } from './whitespace.js'
 
-export function WhitespaceToggle({ show, setShow, t }) {
-  return <button type="button" className="dpm-button dpm-whitespace" aria-pressed={show} onClick={() => setShow(!show)}>
-    {show && '✓ '}{t('diffWhitespace')}</button>
+export function WhitespaceToggle({ show, setShow, t, rules = false, legend = true }) {
+  return <>
+    <button type="button" className="dpm-button dpm-whitespace" aria-pressed={show} onClick={() => setShow(!show)}>
+      {show && '✓ '}{t(rules ? 'ruleWhitespace' : 'diffWhitespace')}</button>
+    {rules && show && legend && <small className="dpm-page-hint">{t('ruleMarksKey')}</small>}
+  </>
 }
 
 export function PageControls({ pages, current, setPage, label, t }) {
@@ -27,14 +31,14 @@ export function PageControls({ pages, current, setPage, label, t }) {
 
 // Each pane owns only its position. Changing the presentation never repaginates
 // the source, and the editor, merge choices and save payload never use this view.
-export function PagedText({ text, label, show = false, markEnd = true, t }) {
+export function PagedText({ text, label, show = false, markEnd = true, rule = false, t }) {
   const pages = useMemo(() => textPages(text), [text])
   const [index, setPage] = useState(0)
   const view = useRef(null)
   useLayoutEffect(() => { setPage(0); view.current.scrollTop = 0 }, [text])
   const current = Math.min(index, pages.length - 1)
   const page = pages[current]
-  const display = useMemo(() => pageText(page, show), [page, show])
+  const display = useMemo(() => show && rule ? ruleMarks(page) : pageText(page, show), [page, show, rule])
   const blank = useMemo(() => pageBlank(page.text), [page])
   const hint = [page.continued && t('pageContinued'), blank && t('pageBlank', blank),
     page.continues && t('pageContinues')].filter(Boolean).join(' · ')

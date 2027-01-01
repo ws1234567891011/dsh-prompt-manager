@@ -4,7 +4,8 @@ import { Button } from './components.jsx'
 import { PagedText, WhitespaceToggle } from './PagedText.jsx'
 import { DiffMark } from './TextDifference.jsx'
 import { lacksFinalNewline, whitespaceText } from './whitespace.js'
-import { openDialog } from './review.js'
+import { focusFirst, openDialog } from './review.js'
+import { onlyReuseUndo } from './proposals.js'
 import { createReuseReader, reuseChange, reuseDifference, reuseGroups, reusePlan,
   reuseStatus, reuseTargetIssue, sameFile, sourceKey, undoReuse } from './reuse.js'
 import style from './reuse.css'
@@ -91,7 +92,7 @@ export function Reuse(props) {
   return <ReuseEditor key={key} {...props}/>
 }
 
-function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, conflict, issue: panelIssue, inEditor }) {
+function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, conflict, issue: panelIssue, inEditor, reuseUndo }) {
   const [reader] = useState(createReuseReader)
   const [groupKey, setGroupKey] = useState('')
   const groups = useMemo(() => reuseGroups(listing, sessionId, groupKey), [listing, sessionId, groupKey])
@@ -111,6 +112,11 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
   const previous = undoReuse(doc, change)
   const ready = !invalid && !pending && source && source.id === selected?.id && !plan.issue
   const canReplace = ready && plan.replace != null
+
+  useLayoutEffect(() => {
+    reuseUndo.current = onlyReuseUndo(doc, change)
+    return () => { reuseUndo.current = false }
+  }, [reuseUndo, doc, change])
 
   useLayoutEffect(() => {
     // Opening the list cancels pending actions just like a panel request, but
@@ -141,9 +147,10 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
     setChange(next)
     setNotice(next.notice)
   }
-  function undo() {
+  function undo(event) {
     if (!previous || pending || busy) return
     if (!update(previous)) return
+    focusFirst(event.currentTarget.closest('.dpm-reuse'), ['[data-reuse-return]'])
     setChange(null); setNotice('reuseUndone')
   }
 
@@ -155,7 +162,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
     <style>{style}</style>
     <div className="dpm-line">
       <strong>{t('reuseTarget')}</strong><bdi dir="ltr" className="dpm-flex">{doc.file.path}</bdi>
-      <Button icon="back" onClick={() => { reader.cancel(); onClose() }}>{t('reuseReturn')}</Button>
+      <Button data-reuse-return="" icon="back" onClick={() => { reader.cancel(); onClose() }}>{t('reuseReturn')}</Button>
     </div>
     <div className="dpm-reuse-pick">
       <label>{t('reuseFrom')}
@@ -186,7 +193,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
     {!invalid && !source && !pending && selected && <div className="dpm-line">
       <Button onClick={() => read(id)}>{t('reuseReload')}</Button>
     </div>}
-    {notice && <div className="dpm-message ok" role="status">{t(notice)}</div>}
+    {notice && !(issue && notice === 'reuseRestored') && <div className="dpm-message ok" role="status">{t(notice)}</div>}
     {!invalid && source && <>
       {plan.issue && <p role="status">{t(plan.issue)}</p>}
       {(!plan.issue || plan.issue === 'reuseBlank') && <Comparison key={JSON.stringify([selectedKey, source.version])}
@@ -195,7 +202,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
     </>}
     <p>{t('reuseNote')}</p>
     <div className="dpm-line">
-      {previous && <Button disabled={pending} onClick={undo}>{t('reuseUndo')}</Button>}
+      {previous && <Button data-reuse-undo="" disabled={pending} onClick={undo}>{t('reuseUndo')}</Button>}
       <span className="dpm-flex"/>
       <Button disabled={!canReplace} onClick={() => setQuestion(true)}>{t('reuseReplace')}</Button>
       <Button icon="add" variant="primary" disabled={!ready || plan.append == null}

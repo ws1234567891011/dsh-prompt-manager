@@ -6,7 +6,7 @@ import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
 import { reviewProposal } from './proposals.js'
 import { checkedListing } from './snapshots.js'
-import { createDrafts, forReuse, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
+import { createDrafts, forReuse, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison, reuseExitPlan, reuseReadGuard } from './drafts.js'
 import { bindFileRead, deferredRead, fileReadPlan, readErrors, readRecovery, retryScope, shownReadErrors, targetsDoc, updateSavedStatus } from './read-retry.js'
 import { Merge } from './Merge.jsx'
 import { mergeDecision } from './merge.js'
@@ -62,6 +62,8 @@ function Page({ t, useSessions, call, memory }) {
     renderListing(next)
   }
   const [doc, setDoc] = useState(null)
+  const [ruleEpoch, setRuleEpoch] = useState(0)
+  const reuseUndo = useRef(false)
   const [mode, setMode] = useState('edit')
   const [inEditor, setInEditor] = useState(false)
   const [busy, setBusy] = useState('loading')
@@ -143,11 +145,12 @@ function Page({ t, useSessions, call, memory }) {
     reviewFocus.current = null
     if (target !== doc || !inEditor) return
     if (latest) focusFirst(editor.current, mergeTargets)
+    else if (mode === 'reuse' && reuseUndo.current) focusFirst(editor.current, ['[data-reuse-undo]'])
     else if (mode === 'edit') focusFirst(editor.current?.closest('.dpm-root'),
       ['#dpm-error button', '#dpm-text', '.dpm-empty button', '.dpm-tabs [aria-pressed=true]'])
     else if (mode === 'diff') focusFirst(editor.current,
       ['.dpm-rule-pages select', '.dpm-rule-diffs h3', '.dpm-diff-tools button', '.dpm-tabs [aria-pressed=true]'])
-  }, [doc, busy, inEditor, mode, latest])
+  }, [doc, busy, inEditor, mode, latest, operation, error])
 
   useLayoutEffect(() => {
     if (!jump.current || busy) return
@@ -192,6 +195,7 @@ function Page({ t, useSessions, call, memory }) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
     if (!next.file || next.file.id !== currentHit?.id) setCurrentHit(null)
     const paused = shelf.paused(next)
+    if (paused && focus) reviewFocus.current = next
     setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null); setValidation(null)
     setLatest(paused?.latest ?? null); setError(null); setNotice(null)
     setFailures(previous => shownReadErrors(doc, next, previous, transition))
@@ -229,11 +233,13 @@ function Page({ t, useSessions, call, memory }) {
       const next = listingTarget(shelf, data, active)
       setListing({ ...data, workspaces: [], indexPending: true })
       void populate(data, next.file?.workspaceId)
-      show(next, keepReuse(mode, doc, next) ? 'reuse' : 'edit', focus, { reset: true })
+      const keep = keepReuse(mode, doc, next)
+      // A list refresh alone cannot settle a conflict or another file's retry.
+      if (!(keep && next === doc && reuseUndo.current)) show(next, keep ? 'reuse' : 'edit', focus, { reset: true })
       if (!next.file) setError(shelf.issue(next, data))
       else if (next.file.workspaceId || !targetIssue(next, data, sessionId)) {
         if (changed(next)) verifyFile(next)
-        else openFile(next.file, null, focus, true)
+        else openFile(next.file, null, focus, 'refresh')
       }
     }, 'loading', code => setRequestError({ code }))
   }
@@ -254,13 +260,14 @@ function Page({ t, useSessions, call, memory }) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
     setDoc(next); setChecked(null); setLatest(null); setNotice(null); setValidation(null)
     setRequestError(null, next)
-    if (!conflict) setError(null)
+    if (error === 'reuseVersionChanged') setError('STALE_VERSION')
+    else if (!conflict) setError(null)
     return true
   }
   const ruleDraft = isRule ? doc : shelf.entries.get('rules') ?? (listing && rulesDoc(listing))
   const mergingRules = !!(isRule && latest || ruleDraft && shelf.paused(ruleDraft))
   function select(id, tab = 'edit') {
-    if (isRule && latest) { setInEditor(true); return true }
+    if (isRule && latest) { reviewFocus.current = doc; setInEditor(true); return true }
     return editRules({ ...ruleDraft, selected: id ?? null }, tab)
   }
   function locateProblem(problem) {
@@ -291,6 +298,7 @@ function Page({ t, useSessions, call, memory }) {
     if (draft.kind === 'rules') return select(draft.selected)
     setCurrentHit(null)
     if (draft !== doc && !show(draft)) return
+    if (draft === doc && latest) reviewFocus.current = doc
     setInEditor(true)
     if (targetIssue(draft, directory.current, sessionId) === 'sessionChanged') return
     if (retryScope(draft.file, directory.current) === 'file') return verifyFile(draft)
@@ -310,7 +318,7 @@ function Page({ t, useSessions, call, memory }) {
     if (plan.action === 'open') return openFile(plan.file, plan.search)
     if (focus) setInEditor(true)
     if (plan.action === 'verify') return verifyFile(plan.doc)
-    if (plan.action === 'refresh') return openFile(plan.file, null, focus, true)
+    if (plan.action === 'refresh') return openFile(plan.file, null, focus, 'refresh')
     setCurrentHit(null); setChecked(null); setRequestError(null)
     if (!latest && mode !== 'reuse') setMode('edit')
   }
@@ -321,16 +329,31 @@ function Page({ t, useSessions, call, memory }) {
     }
     return readFile(plan, true)
   }
-  function openFile(file, search, focus = true, refresh = false) {
+  function focusUndo() {
+    retryFocus.current = null
+    reviewFocus.current = live.current?.doc
+    setInEditor(true)
+  }
+  function openFile(file, search, focus = true, intent = 'open') {
+    const refresh = intent === 'refresh'
     const validate = bindFileRead(file, directory.current)
     const selector = search && targetsDoc(doc, file) ? doc.file : file
     return run(() => openEntry(shelf, selector, sessionId, call), ({ value, next, issue: stale }) => {
       validate(value, directory.current)
       setListing(current => updateFileStatus(current, value))
+      const guard = reuseReadGuard(mode, doc, next, reuseUndo.current, intent)
+      if (guard) {
+        focusUndo()
+        setFailures(previous => readErrors(doc, previous, guard === 'reuseOpenUndo' ? { code: guard } : null, value))
+        if (guard === 'reuseVersionChanged') setError(guard)
+        return
+      }
       if (refresh && !stale && keepReuse(mode, doc, next) && !shelf.get(next)) {
+        if (error === 'reuseVersionChanged') setError(null)
         setFailures(previous => readErrors(doc, previous, null, value)); return
       }
       if (!show(next, 'edit', focus, { accepted: value })) return
+      if (intent === 'leaveReuse') reviewFocus.current = next
       setCurrentHit(search ? file : null)
       if (stale) setError(stale)
       if (!search) return
@@ -345,7 +368,7 @@ function Page({ t, useSessions, call, memory }) {
       }
       jump.current = { target: next, ...pos }
       if (moved) setNotice('hitMoved')
-    }, 'loading', code => setRequestError({ file, search, code, refresh }, live.current?.doc))
+    }, 'loading', code => setRequestError({ file, search, code, refresh: refresh || intent === 'leaveReuse' }, live.current?.doc))
   }
   function retryRead(recovery, trigger) {
     if (busy) return
@@ -373,6 +396,7 @@ function Page({ t, useSessions, call, memory }) {
     confirm(t('discardQ'), t('discard'), () => {
       // Explicitly discarding this revision must not depend on being able to read it.
       if (!shelf.forget(doc)) return
+      if (isRule) setRuleEpoch(epoch => epoch + 1)
       show(shelf.entries.get('rules') ?? rulesDoc(listing), 'edit', false, { reset: true })
       if (isRule || issue || error === 'INVALID_FILE') return load(null)
       openFile(doc.file)
@@ -445,22 +469,25 @@ function Page({ t, useSessions, call, memory }) {
     return call('dismiss', { sessionId, token: suggestion.token })
   }
   function proposalFailure(code) {
-    setRequestError({ code: conflictCodes.includes(code) ? 'STALE_PROPOSAL' : code })
+    if (code === 'proposalReuseUndo') focusUndo()
+    setRequestError({ code: conflictCodes.includes(code) ? 'proposalBaseChanged' : code })
   }
   function reviewSuggestion() {
     const trigger = document.activeElement
     run(() => reviewProposal(shelf, sessionId, listing.suggestion, call), ({ preview, previous, recheck }) => {
       const target = preview.file?.path ?? t('rules')
       if (!recheck) return setQuestion({ message: t('proposalUnchanged', { target }), preview, trigger })
-      const accept = () => run(recheck, take => {
-        const next = take()
+      const accept = () => run(() => recheck(reuseUndo.current), take => {
+        const next = take(directory.current, reuseUndo.current)
         if (!show(next, 'diff', true, { accepted: next.file })) return
+        reviewFocus.current = next
         setListing(current => next.file ? updateFileStatus(current, next.file)
           : { ...current, revision: next.revision, rules: next.base })
       }, 'working', proposalFailure)
       setQuestion({ message: t(previous ? 'reviewReplacement' : 'reviewTarget', { target }), preview, safe: true, trigger,
         label: t(previous ? 'replaceDraft' : 'useProposal'),
-        action: () => previous ? confirm(t('replaceProposalQ', { target }), t('replaceDraft'), accept) : accept() })
+        action: previous ? () => setQuestion({ message: t('replaceProposalQ', { target }), label: t('replaceDraft'),
+          trigger, action: accept }) : accept })
     }, 'loading', proposalFailure)
   }
   function save(confirmed = false) {
@@ -477,7 +504,7 @@ function Page({ t, useSessions, call, memory }) {
       // Only the active page can retire its own reviewed draft, never a new
       // edit or a copy restored after navigating away during the RPC.
       if (!shelf.forget(doc)) { setError('UNKNOWN_SAVE'); return }
-      if (doc.proposal) void call('dismiss', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
+      if (doc.proposal) void call('retireSuggestion', { sessionId: doc.proposedIn, token: doc.proposal }).catch(() => {})
       const suggestion = doc.proposal === listing.suggestion?.token ? null : listing.suggestion
       if (isRule) {
         setListing(current => ({ ...current, ...value, suggestion })); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
@@ -488,7 +515,19 @@ function Page({ t, useSessions, call, memory }) {
       if (verified) setNotice('verifiedSave')
     }, 'saving'), () => { setNotice(null); setError('SAVE_BUSY') })
   }
-  function switchTab(tab) {
+  function switchTab(tab, explicitReturn = false) {
+    if (tab !== 'reuse' && mode === 'reuse') {
+      const needsRead = error === 'reuseVersionChanged' || !!currentRead || entryConflict(doc, directory.current)
+      const exit = reuseExitPlan(tab, reuseUndo.current, needsRead, explicitReturn)
+      if (exit === 'protect') {
+        if (error !== 'reuseVersionChanged') setRequestError({ code: 'reuseOpenUndo' })
+        focusUndo()
+        focusFirst(editor.current, ['[data-reuse-undo]'])
+        return
+      }
+      if (exit === 'reload') return openFile(doc.file, null, true, 'leaveReuse')
+      if (['proposalReuseUndo', 'reuseOpenUndo'].includes(operation?.code)) setRequestError(null)
+    }
     if (tab !== 'diff') setChecked(null)
     if (tab === 'diff' && !latest && !conflict && dirty && !issue) { check(); return }
     if (tab === 'reuse' && mode !== 'reuse') {
@@ -503,10 +542,13 @@ function Page({ t, useSessions, call, memory }) {
     t('reviewReady', { action: t(saveLabel) })
   const shared = React.useMemo(() => sharedBy(listing, doc?.file), [listing, doc?.file])
   const showProposal = listing?.suggestion && listing.suggestion.token !== doc?.proposal
+  // Back to editor would have to re-read a revoked entry. Undo is local.
+  const explain = code => t(issue && ['reuseOpenUndo', 'reuseVersionChanged', 'proposalReuseUndo'].includes(code)
+    ? 'reuseEntryUndo' : code)
   const header = doc && <>
     <div className="dpm-line dpm-meta">
       <h2>{isRule ? t('rules') : doc.file.name}</h2><small>{isRule ? t('scope') : doc.file.workspaceTitle || t(doc.file.scope)}</small>
-      {isRule && <small className="dpm-stats">{t('active', { count: enabled, total: doc.rules.length })}</small>}
+      {isRule && !latest && <small className="dpm-stats">{t('active', { count: enabled, total: doc.rules.length })}</small>}
     </div>
     {!isRule && <div className="dpm-path" dir="auto">{doc.file.path}</div>}
     {shared.length > 1 && <details className="dpm-shared"><summary>{t('sharedFile', { count: shared.length })}</summary>
@@ -535,14 +577,16 @@ function Page({ t, useSessions, call, memory }) {
           returning.current = true; setInEditor(false)
         }}>{t('back')}</Button>}
         <h1>{t('title')}</h1><span className="dpm-flex"/>
+        {!inEditor && mode === 'reuse' && reuseUndo.current && <Button variant="back" disabled={!!busy}
+          onClick={focusUndo}>{t('returnToReuse')}</Button>}
         {dirty && <span className="dpm-dirty" title={t('draftNote')}>{t('dirty')}</span>}
         <Button icon="refresh" disabled={!!busy} onClick={() => doc ? load(doc, inEditor) : load()}>{t(listing ? 'refresh' : 'retry')}</Button>
       </header>
       {busy && <div role="status" className="dpm-loading"><progress aria-label={t(busy)}/>{t(busy)}</div>}
       {!busy && failedRead && <ReadNotice t={t} recovery={failedRead} retry={retryRead} id="dpm-failed"/>}
       {!busy && operation && <div role="alert" className="dpm-message error">
-        {operation.label && t(operation.label)} {t(operation.code)}</div>}
-      {(error || externalChange) && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{t(error || 'STALE_VERSION')}
+        {operation.label && t(operation.label)} {explain(operation.code)}</div>}
+      {(error || externalChange) && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{explain(error || 'STALE_VERSION')}
         {conflict && !issue && !latest && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
       </div>}
       {message && <div role="status" className={notice === 'hitGone' ? 'dpm-message warn' : 'dpm-message ok'}>{message}</div>}
@@ -569,12 +613,13 @@ function Page({ t, useSessions, call, memory }) {
               <Button disabled={!!issue} onClick={() => acceptLatest()}>{t('useLatest')}</Button>
               <Button onClick={cancelMerge}>{t('mergeCancel')}</Button>
             </Merge>
-            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update, busy, conflict, issue, inEditor }} onClose={() => {
-              returnToText.current = true; setMode('edit')
+            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update, busy, issue, inEditor, reuseUndo }}
+              conflict={conflict || error === 'reuseVersionChanged'} onClose={() => {
+               returnToText.current = true; switchTab('edit', true)
             }}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>
             : mode === 'preview' ? <PromptPreview key={doc.revision} t={t} rules={doc.rules}/>
-            : isRule ? <RuleEditor {...{ t, doc, update, add, confirm, invalid }}/>
+            : isRule ? <RuleEditor key={JSON.stringify([sessionId, doc.selected, doc.revision, ruleEpoch])} {...{ t, doc, update, add, confirm, invalid }}/>
             : <FileEditor {...{ t, doc, update, invalid }}/>}
           {!latest && mode !== 'reuse' && <footer>
             {dirty && !isRule && !doc.text.trim() && <p className="dpm-red">{t(doc.file.version === null ? 'emptyFile' : 'clearFile')}</p>}

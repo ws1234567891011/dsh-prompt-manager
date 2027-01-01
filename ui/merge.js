@@ -24,8 +24,15 @@ export const mergeLabels = {
   mergePending: ['还有 {count} 处冲突，请逐项选择。', 'Choose how to resolve each conflict ({count} left).'],
   mergeLocate: ['定位第 {index} 处', 'Go to conflict {index}'],
   mergeReady: ['没有未解决的冲突', 'No unresolved conflicts'], mergeBlank: ['（空）', '(empty)'],
+  mergeActive: ['合并后启用 {count}/{total}', 'Enabled after merge: {count}/{total}'],
   mergeAbsent: ['（不存在）', '(absent)'], mergeEnabled: ['启用状态', 'Enabled state'],
-  mergeRemove: ['删除与修改冲突', 'Deletion vs. change'], mergeOrder: ['规则顺序（保留双方新增的规则）', 'Rule order (keeps additions from both sides)'],
+  mergeActivation: ['启用状态与正文', 'Enabled state and rule text'],
+  mergeActivationHint: ['启用状态和正文一起选，名称和顺序单独合并。显示空白标记可区分 \\r、\\n 和 \\r\\n。',
+    'Choose state and text together. Name and order merge separately. Show whitespace to see \\r, \\n and \\r\\n.'],
+  mergeCompared: ['对比版', 'Compared'], mergeRemove: ['删除与修改冲突', 'Deletion vs. change'],
+  mergeOrder: ['规则顺序', 'Rule order'],
+  mergeOrderHint: ['这里只选顺序，列出全部候选。已选删除的规则不会出现在结果中。改选保留或启用状态后，请重新确认顺序。',
+    'Choose the order only. All candidates are listed, but removed rules stay out of the result. Confirm the order again if you change which rules to keep or enable.'],
   mergeRange: ['原文第 {from}–{to} 行', 'Original lines {from}–{to}'], mergeInsert: ['原文第 {line} 行之前插入', 'Insertion before original line {line}'],
   mergeManual: ['手动编辑', 'Edit manually'], mergeWhole: ['内容过大或无法可靠定位改动，请手动合并全文。', 'Too large or ambiguous for a reliable merge. Merge the full text manually.'],
   mergeManualNote: ['请编辑下方内容，注意保留需要的换行；如无需改动，请直接选择版本。', 'Edit the text below, including line breaks. To keep a version unchanged, choose it above.'],
@@ -54,6 +61,17 @@ export function mergeProgress(conflicts, choices) {
     count++
   })
   return { count, first }
+}
+
+// An order chosen before the active set changed is no longer confirmed.
+// Store the reset in the choices themselves so a paused merge cannot revive it.
+export function chooseMerge(conflicts, choices, index, value) {
+  const next = { ...choices, [index]: value }
+  if (choices[index] !== value && ['mergeActivation', 'mergeEnabled', 'mergeRemove'].includes(conflicts[index].field)) {
+    const order = conflicts.findIndex(c => c.field === 'mergeOrder')
+    if (order >= 0) delete next[order]
+  }
+  return next
 }
 
 const fields = ['name', 'text', 'enabled']
@@ -87,20 +105,43 @@ function mergeRules(doc, latest, ask) {
       if (moved || fields.some(key => !sameField(key, b, r ?? d))) rows.set(id, ask({ field: 'mergeRemove', id, base: b, latest: r, draft: d }))
       continue
     }
-    const values = fields.map(key => {
+    function read(key, field) {
       if (sameField(key, r, d) || sameField(key, b, d)) return () => r[key]
       if (sameField(key, b, r)) return () => d[key]
-      const field = { name: 'ruleName', text: 'ruleBody', enabled: 'mergeEnabled' }[key]
       return ask({ field, id, base: b?.[key], latest: r[key], draft: d[key] })
-    })
-    rows.set(id, choices => ({ id, name: values[0](choices), text: values[1](choices), enabled: values[2](choices) }))
+    }
+    const name = read('name', 'ruleName')
+    const off = r.enabled ? d : r
+    // Never apply an opt-in to text edited while off. Concurrent additions
+    // have no original to inherit from; keep distinct new bodies intact too.
+    const link = r.enabled !== d.enabled && (!b ? r.text !== d.text
+      : !b.enabled && off.text !== b.text && r.text.trim() !== d.text.trim())
+    if (link) {
+      const pair = row => row && { enabled: row.enabled, text: row.text }
+      const body = ask({ field: 'mergeActivation', id, base: pair(b), latest: pair(r), draft: pair(d) })
+      rows.set(id, choices => ({ id, name: name(choices), ...body(choices) }))
+    } else {
+      const text = read('text', 'ruleBody'), enabled = read('enabled', 'mergeEnabled')
+      rows.set(id, choices => ({ id, name: name(choices), text: text(choices), enabled: enabled(choices) }))
+    }
   }
   const [b, r, d] = [base, remote, draft].map(map => [...map.keys()].filter(id => rows.has(id)))
   const left = weave(r, d), right = weave(d, r)
-  const unchanged = (ids, side, other) => equalOrder(ids, b.filter(id => side.has(id))) && ids.every(id => other.has(id))
+  function canYieldOrder(ids, side, other) {
+    if (!equalOrder(ids, b.filter(id => side.has(id))) || ids.some(id => !other.has(id))) return false
+    // An unchanged order still matters when this side enabled a rule the other
+    // moved while off. Include possible opt-ins, but exclude definite opt-outs.
+    const active = ids.filter(id => {
+      const here = side.get(id).enabled, there = other.get(id).enabled
+      return base.get(id).enabled ? here && there : here || there
+    })
+    const pos = new Map([...other.keys()].map((id, i) => [id, i]))
+    return !active.some((id, i) => side.get(id).enabled && !other.get(id).enabled &&
+      active.some((peer, j) => (i < j) !== (pos.get(id) < pos.get(peer))))
+  }
   let order
-  if (equalOrder(left, right) || unchanged(d, draft, remote)) order = () => left
-  else if (unchanged(r, remote, draft)) order = () => right
+  if (equalOrder(left, right) || canYieldOrder(d, draft, remote)) order = () => left
+  else if (canYieldOrder(r, remote, draft)) order = () => right
   else order = ask({ field: 'mergeOrder', base: b, latest: left, draft: right })
   return choices => {
     const rules = order(choices).map(id => rows.get(id)(choices)).filter(Boolean)

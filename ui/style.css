@@ -163,6 +163,7 @@
 .dpm-rule-diffs { display: flex; flex-direction: column; gap: 16px; overflow-y: auto; min-height: 150px; flex: 1; }
 .dpm-rule-diffs section { display: flex; flex: none; flex-direction: column; gap: 5px; overflow-wrap: anywhere; }
 .dpm-rule-diffs section + section { border-top: 1px solid var(--border); padding-top: 12px; }
+.dpm-rule-diffs bdi, .dpm-merge-rule bdi, .dpm-merge-item legend { white-space: pre-wrap; tab-size: 4; }
 .dpm-rule-diffs h3:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
 .dpm-rule-diffs :is(.dpm-form,.dpm-comparison) { min-height: auto; flex: none; padding-top: 6px; }
 .dpm-root :is(.dpm-editor,.dpm-review) .dpm-rule-diffs pre { flex: none; min-height: auto; max-height: 40vh; }

@@ -2,11 +2,13 @@ import React from 'react'
 import { leaf, move, projectGroups, summary } from './model.js'
 import { PageControls, PagedText, WhitespaceToggle } from './PagedText.jsx'
 import { focusFirst, RULE_PAGE_SIZE, ruleReview } from './review.js'
-import { PAGE_SIZE, reviewKey } from './paging.js'
+import { reviewKey } from './paging.js'
+import { displayName } from './whitespace.js'
 import { TextDifference } from './TextDifference.jsx'
 import { visibleGroups } from './navigation.js'
 import { ProjectSearch } from './ProjectSearch.jsx'
 import { RuleList } from './RuleList.jsx'
+import { editRuleInput, ruleTextView } from './rule-text.js'
 import { draftKey, MAX_DRAFTS } from './drafts.js'
 
 const paths = {
@@ -133,6 +135,7 @@ function validation(field, invalid) {
 }
 
 export function RuleEditor({ t, doc, update, add, confirm, invalid }) {
+  const history = React.useRef(null)
   const index = doc.rules.findIndex(r => r.id === doc.selected)
   const rule = doc.rules[index]
   if (!rule) return <div className="dpm-empty">
@@ -149,7 +152,7 @@ export function RuleEditor({ t, doc, update, add, confirm, invalid }) {
       update({ ...doc, rules, selected: (rules[index] ?? rules.at(-1))?.id ?? null })
     })
   }
-  return <div className="dpm-form" key={rule.id}>
+  return <div className="dpm-form">
     <div className="dpm-line">
       <label htmlFor="dpm-name">{t('ruleName')}</label>
       <span className="dpm-flex"/>
@@ -163,8 +166,12 @@ export function RuleEditor({ t, doc, update, add, confirm, invalid }) {
     <input id="dpm-name" type="text" value={rule.name} autoFocus={!rule.name} {...validation('name', invalid)}
       placeholder={t('nameHint')} onChange={event => change({ name: event.target.value })}/>
     <label htmlFor="dpm-text">{t('ruleBody')}</label>
-    <textarea id="dpm-text" value={rule.text} spellCheck={false} placeholder={t('ruleHint')} {...validation('text', invalid)}
-      onChange={event => change({ text: event.target.value })}/>
+    <textarea id="dpm-text" value={ruleTextView(rule.text)} spellCheck={false} placeholder={t('ruleHint')} {...validation('text', invalid)}
+      onChange={event => {
+        const { value, selectionEnd } = event.currentTarget
+        const result = editRuleInput(history.current, doc, rule, value, selectionEnd, event.nativeEvent?.inputType)
+        if (change({ text: result.text })) history.current = result.history
+      }}/>
     <small>{t('chars', { n: rule.text.length })}</small>
   </div>
 }
@@ -188,13 +195,19 @@ export function PromptPreview({ rules, t }) {
     <PagedText label={t('preview')} text={active || t('previewEmpty')} markEnd={false} t={t}/></div>
 }
 
-function RuleBody({ rule, label, t }) {
+function RuleChange({ item: { from, to }, label, first, conflict, suggestion, t }) {
   const [show, setShow] = React.useState(false)
-  const long = rule.text.length > PAGE_SIZE
-  return <>
-    {long && <div className="dpm-line"><WhitespaceToggle {...{ show, setShow, t }}/></div>}
-    <PagedText label={`${label} · ${t('ruleBody')}`} text={rule.text} markEnd={long} show={long && show} t={t}/>
-  </>
+  const heading = r => `${r.position}. [${t(r.enabled ? 'on' : 'off')}] ${displayName(r.name, show) || t('unnamed')}`
+  return <section>
+    <h3 tabIndex={-1} data-first-removal={first || undefined}>{label}</h3>
+    {from && <div className="dpm-red">− <bdi>{heading(from)}</bdi></div>}
+    {to && <div className="dpm-green">＋ <bdi>{heading(to)}</bdi></div>}
+    {from?.text !== to?.text ? <TextDifference before={from?.text ?? ''} after={to?.text ?? ''}
+      marks={{ show, setShow }} {...{ label, conflict, suggestion, t }}/>
+      : <><small>{t('reviewUnchangedText')}</small>
+        <div className="dpm-line"><WhitespaceToggle rules {...{ show, setShow, t }}/></div>
+        <PagedText label={`${label} · ${t('ruleBody')}`} text={to.text} rule markEnd={show} {...{ show, t }}/></>}
+  </section>
 }
 
 export function Difference({ doc, latest, suggestion = false, t }) {
@@ -218,7 +231,6 @@ function RuleDifference({ before, after, t, conflict, suggestion }) {
     if (position?.pages === pages && position.locate) focusFirst(list.current, ['[data-first-removal]'], 'start')
   }, [pages, position])
   if (!page) return <div className="dpm-empty">{t('noChanges')}</div>
-  const heading = r => `${r.position}. [${t(r.enabled ? 'on' : 'off')}] ${r.name || t('unnamed')}`
   return <>
     {(pages.length > 1 || firstRemoval > 0) && <div className="dpm-rule-pages">
       <div className="dpm-line"><strong role="status" aria-atomic="true">{t('reviewRange', { from: page.from, to: page.to, total: page.total })}</strong>
@@ -232,16 +244,8 @@ function RuleDifference({ before, after, t, conflict, suggestion }) {
       </>}
     </div>}
     <div key={current} ref={list} className="dpm-rule-diffs">
-      {page.items.map(({ id, from, to, type }, i) => {
-        const label = t('reviewItem', { index: page.from + i, type: t(type) })
-        return <section key={id}>
-          <h3 tabIndex={-1} data-first-removal={page.from + i - 1 === firstRemoval || undefined}>{label}</h3>
-          {from && <div className="dpm-red">− <bdi>{heading(from)}</bdi></div>}
-          {to && <div className="dpm-green">＋ <bdi>{heading(to)}</bdi></div>}
-          {from?.text !== to?.text ? <TextDifference before={from?.text ?? ''} after={to?.text ?? ''} {...{ label, conflict, suggestion, t }}/>
-            : <><small>{t('reviewUnchangedText')}</small><RuleBody rule={to} {...{ label, t }}/></>}
-        </section>
-      })}
+      {page.items.map((item, i) => <RuleChange key={item.id} first={page.from + i - 1 === firstRemoval}
+        label={t('reviewItem', { index: page.from + i, type: t(item.type) })} {...{ item, conflict, suggestion, t }}/>)}
     </div>
   </>
 }

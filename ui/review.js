@@ -72,21 +72,30 @@ export function problemDraft(doc, problem) {
 // Only the visible page mounts line diffs. The summary and the save target
 // always cover the entire comparison, including removals after the last edit.
 export const RULE_PAGE_SIZE = 4
+export const rulePages = rows => pagesOf(rows, RULE_PAGE_SIZE)
+// Ordering shows one compact line per ID, not a whole rule. Page by ID
+// before formatting names so toggling markers cannot change the boundaries.
+export const orderPages = ids => pagesOf(ids, 16)
+
+function pagesOf(rows, size) {
+  const pages = []
+  for (let i = 0; i < rows.length; i += size) {
+    const items = rows.slice(i, i + size)
+    pages.push({ items, from: i + 1, to: i + items.length, total: rows.length })
+  }
+  return pages
+}
+
 export function ruleReview(before, after) {
   const changes = ruleChanges(before, after)
   const counts = { added: 0, modified: 0, shifted: 0, removed: 0 }
-  const pages = []
   for (const change of changes) {
     const { from, to } = change
     if (from && to && from.enabled === to.enabled && from.name === to.name && from.text === to.text) change.type = 'shifted'
     counts[change.type]++
   }
-  for (let i = 0; i < changes.length; i += RULE_PAGE_SIZE) {
-    const items = changes.slice(i, i + RULE_PAGE_SIZE)
-    pages.push({ items, from: i + 1, to: i + items.length, total: changes.length })
-  }
   const firstRemoval = changes.findIndex(change => change.type === 'removed')
-  return { pages, counts, firstRemoval }
+  return { pages: rulePages(changes), counts, firstRemoval }
 }
 
 // No write callback is provided to this handler, even on the confirmed diff tab.

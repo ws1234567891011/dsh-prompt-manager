@@ -22,7 +22,7 @@ async function setup(kind, text = 'suggested', missing = false) {
   const calls = []
   async function call(name, input) {
     calls.push(name)
-    assert.ok(['list', 'suggestion'].includes(name))
+    assert.ok(['list', 'suggestion', 'confirmSuggestion'].includes(name))
     assert.equal(input.sessionId, sessionId)
     const result = await rpc(name, input, undefined, { principal: { kind: 'owner' } })
     if (!result.ok) throw result.error
@@ -104,7 +104,7 @@ for (const kind of ['rules', 'file']) {
     assert.deepEqual(next, { ...preview, proposedIn: sessionId, proposal: x.info.token })
     assert.equal(x.shelf.track(next), true)
     assert.equal(x.shelf.paused(next), null)
-    assert.deepEqual(x.calls, ['list', 'suggestion', 'list', 'suggestion'])
+    assert.deepEqual(x.calls, ['list', 'suggestion', 'list', 'suggestion', 'confirmSuggestion'])
     assert.equal(x.stored.revision, 3)
     assert.equal(x.file.text, 'base')
   })

@@ -57,6 +57,24 @@ export function keepReuse(mode, doc, next) {
     doc.sessionId === next.sessionId && sameEntry(doc.file, next.file) && sameDraft(doc, next)
 }
 
+// A successful read is not permission to remount the editor that owns the
+// only copy of a draft. Never attach old text to the newly read version.
+export function reuseReadGuard(mode, doc, next, onlyUndo, intent) {
+  if (!onlyUndo || mode !== 'reuse' || intent === 'leaveReuse' || !doc?.file || !next.file ||
+      doc.sessionId !== next.sessionId || draftKey(doc) !== draftKey(next)) return null
+  if (!sameVersion(doc.file, next.file)) return 'reuseVersionChanged'
+  if (!sameEntry(doc.file, next.file)) return 'reuseOpenUndo'
+  if (!keepReuse(mode, doc, next)) return 'reuseVersionChanged'
+  return intent === 'refresh' ? null : 'reuseOpenUndo'
+}
+
+// A tab click is not consent to discard the only copy of the former draft.
+export function reuseExitPlan(tab, onlyUndo, versionChanged, explicitReturn) {
+  if (tab === 'reuse' || !onlyUndo) return 'switch'
+  if (!explicitReturn || tab !== 'edit') return 'protect'
+  return versionChanged ? 'reload' : 'switch'
+}
+
 // Opening another file is transactional. Read and verify its entry before
 // switching editors; a read failure is never a conflict on the old draft.
 export async function openEntry(shelf, file, sessionId, call) {

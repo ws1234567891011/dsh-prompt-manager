@@ -8,8 +8,10 @@ import { createManager, rpcHandler } from '../lib/manager.js'
 import { searchEndpoints } from '../lib/search.js'
 import { fileFormat } from '../lib/format.js'
 import { fileInsights } from '../ui/insights.js'
-import { fileDoc, payload, updateFileStatus } from '../ui/model.js'
-import { createDrafts, openEntry } from '../ui/drafts.js'
+import { fileDoc, payload, targetIssue, updateFileStatus } from '../ui/model.js'
+import { createDrafts, openEntry, readComparison, reloadComparison } from '../ui/drafts.js'
+import { planMerge } from '../ui/merge.js'
+import { bindFileRead, deferredRead, fileReadPlan, keepReadError, readErrors, readRecovery, shownReadErrors, updateSavedStatus } from '../ui/read-retry.js'
 import { createFindRunner, findProjects, locateHit, searchScope } from '../ui/find.js'
 import { checkedListing, validFileSnapshot } from '../ui/snapshots.js'
 import { applyGroups, beginGroups, invalidateProjects, projectIndex } from '../ui/project-state.js'
@@ -388,6 +390,176 @@ function ownerCall(service) {
   }
 }
 
+test('当前草稿核对与另一文件打开先后失败，按各自入口恢复，不用目录大小替代版本', async t => {
+  const { service, state, repo } = await environmentFixture(t)
+  const a = join(repo, 'AGENTS.md'), b = join(repo, 'CLAUDE.md')
+  await writeFile(a, 'base')
+  await writeFile(b, Buffer.from([0xff]))
+  const call = ownerCall(service), shelf = createDrafts()
+  const listing = checkedListing(await call('list', { sessionId: 's' }))
+  const entry = path => listing.files.find(row => row.path === path)
+  const { next } = await openEntry(shelf, entry(a), 's', call)
+  const doc = { ...next, text: 'mine' }
+  shelf.track(doc)
+  await rename(a, join(repo, 'previous'))
+  await writeFile(a, Buffer.alloc(MiB + 1))
+  await assert.rejects(readComparison(doc, 's', call), { code: 'TOO_LARGE' })
+  const failure = { verify: true, file: doc.file, code: 'TOO_LARGE' }
+  const first = readErrors(doc, {}, failure)
+  await assert.rejects(openEntry(shelf, entry(b), 's', call), { code: 'INVALID_TEXT' })
+  const both = readErrors(doc, first, { file: entry(b), code: 'INVALID_TEXT' })
+  assert.equal(both.active, failure)
+  const other = readRecovery(doc, listing, null, both.request)
+  assert.equal(other.action, 'retryOpen')
+  assert.equal(other.file.path, b)
+  const edited = { ...doc, text: 'keep editing' }
+  shelf.track(edited)
+  const pending = readErrors(edited, both, null)
+  const check = readRecovery(edited, listing, null, pending.active)
+  assert.equal(check.action, 'retryVerify')
+  assert.equal(check.retry.doc, edited)
+  assert.equal(fileReadPlan(edited, entry(a), pending.active).action, 'verify')
+  await assert.rejects(readComparison(check.retry.doc, 's', call), { code: 'TOO_LARGE' })
+  const repeated = readErrors(edited, pending, failure)
+  assert.equal(repeated.request, both.request)
+  await writeFile(a, 'next')
+  const fresh = await readComparison(check.retry.doc, 's', call)
+  assert.equal(fresh.size, entry(a).size)
+  const checked = readErrors(edited, repeated, null, fresh)
+  assert.equal(checked.active, null)
+  assert.equal(shelf.issue(edited, fresh), 'STALE_VERSION')
+  assert.equal(checked.request, both.request)
+  await writeFile(b, 'ready')
+  const retry = readRecovery(edited, listing, null, checked.request)
+  assert.equal(retry.file, entry(b))
+  const recovered = await openEntry(shelf, retry.retry.file, 's', call)
+  assert.equal(recovered.next.text, 'ready')
+  assert.equal(keepReadError(edited, pending.active, recovered.value), failure)
+  assert.equal(readErrors(edited, checked, null, recovered.value).request, null)
+  assert.equal(shelf.last(), edited)
+  assert.equal(state.guards.length, 0)
+})
+
+test('文件合并期间另一文件的重试不被重读失败、取消、生成或采用操作误清除', async t => {
+  const { service, state, repo } = await environmentFixture(t)
+  const a = join(repo, 'AGENTS.md'), b = join(repo, 'CLAUDE.md')
+  await writeFile(a, 'base')
+  await writeFile(b, Buffer.from([0xff]))
+  const call = ownerCall(service), shelf = createDrafts()
+  const listing = checkedListing(await call('list', { sessionId: 's' }))
+  const row = path => listing.files.find(file => file.path === path)
+  const { next } = await openEntry(shelf, row(a), 's', call)
+  const doc = { ...next, text: 'draft' }
+  shelf.track(doc)
+  await assert.rejects(openEntry(shelf, row(b), 's', call), { code: 'INVALID_TEXT' })
+  const request = { file: row(b), code: 'INVALID_TEXT' }
+  const pending = readErrors(doc, {}, request)
+  await writeFile(a, 'external')
+  const latest = await readComparison(doc, 's', call)
+  const compared = readErrors(doc, pending, null, latest)
+  const plan = planMerge(doc, latest), choices = [{ text: 'manual' }]
+  shelf.pause(doc, latest, { plan, choices })
+  await rename(a, join(repo, 'stored'))
+  await writeFile(a, Buffer.from([0xff]))
+  await assert.rejects(reloadComparison(doc, latest, 's', call, true), { code: 'INVALID_TEXT' })
+  const denied = readErrors(doc, compared, { code: 'INVALID_TEXT', label: 'adoptFailed' })
+  assert.equal(shelf.paused(doc, latest).state.choices, choices)
+  assert.equal(denied.request, request)
+  const merged = plan.resolve(choices)
+  assert.equal(merged.text, 'manual')
+  assert.equal(payload(merged).version, latest.version)
+  await writeFile(a, 'newer')
+  const reload = await reloadComparison(doc, latest, 's', call)
+  assert.equal(reload.next.text, 'newer')
+  for (const [target, accepted] of [[doc], [merged], [reload.next, reload.fresh]]) {
+    const errors = shownReadErrors(doc, target, denied, { accepted })
+    assert.equal(errors.operation, undefined)
+    const recovery = readRecovery(target, listing, null, errors.request)
+    assert.equal(recovery.action, 'retryOpen')
+    assert.equal(recovery.retry.file, row(b))
+  }
+  shelf.finish(doc); shelf.track(merged)
+  await writeFile(b, 'ready')
+  const opened = await openEntry(shelf, request.file, 's', call)
+  assert.deepEqual(shownReadErrors(merged, opened.next, denied, { accepted: opened.value }), {})
+  assert.equal(shelf.last(), merged)
+  assert.equal(await readFile(a, 'utf8'), 'newer')
+  assert.equal(state.guards.length, 0)
+})
+
+test('当前文件检查通过及保存后仍可重试另一文件，不转移保存目标', async t => {
+  const { service, state, repo } = await environmentFixture(t)
+  const a = join(repo, 'AGENTS.md'), b = join(repo, 'CLAUDE.md')
+  await writeFile(a, 'initial')
+  await writeFile(b, Buffer.from([0xff]))
+  const call = ownerCall(service), shelf = createDrafts()
+  const listing = checkedListing(await call('list', { sessionId: 's' }))
+  const row = path => listing.files.find(file => file.path === path)
+  const { next } = await openEntry(shelf, row(a), 's', call)
+  const doc = { ...next, text: 'changed' }
+  shelf.track(doc)
+  await assert.rejects(openEntry(shelf, row(b), 's', call), { code: 'INVALID_TEXT' })
+  const failed = { file: row(b), code: 'INVALID_TEXT' }
+  const both = readErrors(doc, { active: deferredRead(doc) }, failed)
+  const view = { doc, listing, sessionId: 's' }
+  const preview = await call('previewFile', payload(doc))
+  const ready = acceptPreview(reviewStamp(view, shelf), view, shelf, preview)
+  const checked = readErrors(ready.doc, both, null, ready.doc.file)
+  assert.equal(checked.active, null)
+  assert.equal(checked.request, failed)
+  assert.equal(checkedAction(ready.checked, { ...view, ...ready, mode: 'diff' }, shelf), 'save')
+  const { value } = await commitDraft(ready.doc, 's', call)
+  assert.ok(shelf.forget(ready.doc))
+  const saved = fileDoc(value, 's')
+  const recovery = readRecovery(saved, listing, null, readErrors(saved, checked, null, value).request)
+  assert.equal(recovery.file, row(b))
+  assert.equal(recovery.action, 'retryOpen')
+  assert.equal(await readFile(a, 'utf8'), 'changed')
+  assert.deepEqual(await readFile(b), Buffer.from([0xff]))
+  assert.equal(state.guards.length, 1)
+})
+
+test('目录恢复后仍需核对同大小草稿；失联前返回的正文不能替代重读', async t => {
+  const { service, state, repo, paths } = await environmentFixture(t)
+  const path = join(repo, 'AGENTS.md')
+  await writeFile(path, 'old')
+  const call = ownerCall(service), shelf = createDrafts()
+  let listing = { files: [], workspaces: projectIndex((await call('projectIndex', {})).workspaces, 1) }
+  const probe = async retry => {
+    const request = { workspaceIds: ['root'], retry }
+    listing = beginGroups(listing, request)
+    const result = await call('projectBatch', { workspaceIds: request.workspaceIds })
+    listing = applyGroups(listing, result.workspaces, request)
+  }
+  await probe(false)
+  const row = () => listing.workspaces.find(group => group.workspaceId === 'root').files.find(file => file.path === path)
+  const { next } = await openEntry(shelf, row(), 's', call)
+  const doc = { ...next, text: 'unsaved' }
+  shelf.track(doc)
+  const validate = bindFileRead(doc.file, listing), old = await readComparison(doc, 's', call)
+  paths.delete('env-root')
+  await probe(true)
+  const pending = deferredRead(doc)
+  const recover = () => readRecovery(doc, listing, targetIssue(doc, listing, 's'), pending)
+  assert.equal(recover().action, 'retryProject')
+  await rename(path, join(repo, 'previous'))
+  await writeFile(path, 'new')
+  paths.set('env-root', repo)
+  await probe(true)
+  assert.throws(() => validate(old, listing), { code: 'workspaceChanged' })
+  assert.equal(row().size, old.size)
+  assert.equal(targetIssue(doc, listing, 's'), null)
+  assert.equal(recover().action, 'retryVerify')
+  assert.equal(recover().label, 'notVerified')
+  assert.equal(fileReadPlan(doc, row(), pending).action, 'verify')
+  const accept = bindFileRead(doc.file, listing)
+  const fresh = await readComparison(recover().retry.doc, 's', call)
+  accept(fresh, listing)
+  assert.equal(shelf.issue(doc, fresh), 'STALE_VERSION')
+  assert.equal(shelf.last(), doc)
+  assert.equal(state.guards.length, 0)
+})
+
 test('通过所有者接口加载共享文件，预览前后失联保留草稿，重试后重新检查并只写一次', async t => {
   const { service, state, paths, repo } = await environmentFixture(t)
   const path = join(repo, 'AGENTS.md')
@@ -427,7 +599,8 @@ test('通过所有者接口加载共享文件，预览前后失联保留草稿�
   assert.equal(checkedAction(ready.checked, { ...view(), ...ready, mode: 'diff' }, shelf), 'save')
   const { value } = await commitDraft(ready.doc, 's', call)
   assert.ok(validFileSnapshot(value))
-  listing = updateFileStatus(listing, value)
+  assert.equal(updateSavedStatus(listing, value, stamp), listing)
+  listing = updateSavedStatus(listing, value, ready.checked)
   assert.equal(state.guards.length, 1)
   assert.equal(await readFile(path, 'utf8'), '\uFEFF新稿🌲\r\n第二行\n')
   for (const entry of shared()) {

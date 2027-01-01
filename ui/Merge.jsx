@@ -71,7 +71,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt, header, chi
       setState(next)
       shelf.pause(doc, latest, { ...next, plan: saved?.plan ?? plan })
     }
-    return <fieldset key={i} className="dpm-merge-item" tabIndex={-1} ref={i === first ? unresolved : null}>
+    return <fieldset key={i} className="dpm-merge-item" tabIndex={-1} data-unresolved={i === first || undefined} ref={i === first ? unresolved : null}>
       <legend>{i + 1}. {id && `${names.get(id)} · ${id} / `}{heading}</legend>
       <Columns values={conflict} {...{ t, render, choice, choose }}/>
       {conflict.editable && <Button aria-pressed={manual} onClick={() => choose(edits[i] ?? 'manual')}>
@@ -88,7 +88,7 @@ export function Merge({ doc, latest, t, shelf, onAccept, blockAdopt, header, chi
       <div className="dpm-line"><WhitespaceToggle {...{ show, setShow, t }}/></div>
       {!(files && plan.conflicts.length && plan.conflicts[0].start === undefined) && <Columns values={columns} {...{ t, render }}/>}
       {plan.conflicts.map(renderConflict)}
-      {merged && <details onToggle={revealPreview}><summary>{t('mergeResult')}</summary>
+      {merged && <details onToggle={revealPreview}><summary className="dpm-merge-preview">{t('mergeResult')}</summary>
         {render(files ? (merged.editing ? merged.text : undefined) : merged.rules, t('mergeResult'))}</details>}
     </div>
     <footer className="dpm-merge-footer">

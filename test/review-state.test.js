@@ -149,6 +149,21 @@ test('采用版本的重读期间若手动合并变化，旧确认不能清除�
   assert.equal(shelf.paused(doc).state.choices[0].text, '新的手工编辑')
 })
 
+test('同批收到目录撤销和采用版本回执时，按已收到的目录拒绝清除合并稿', async () => {
+  const { view, shelf } = fileCase(), { doc, listing } = view
+  const text = 'other', latest = { ...doc.file, version: '2', text, size: text.length, format: fileFormat(text) }
+  const painted = { ...view, latest }, state = { choices: [{ text: 'manual change' }] }
+  shelf.pause(doc, latest, state)
+  const stamp = reviewStamp(painted, shelf)
+  const read = Promise.withResolvers(), pending = reloadComparison(doc, latest, 's', () => read.promise, true)
+  const received = invalidateProjects(listing, findProjects(listing), { changedWorkspaceIds: ['p'] })
+  read.resolve(latest)
+  assert.equal((await pending).fresh, latest)
+  assert.equal(currentReview(stamp, painted, shelf), true)
+  assert.equal(currentReview(stamp, { ...painted, listing: received }, shelf), false)
+  assert.equal(shelf.paused(doc).state, state)
+})
+
 test('远程会话可对比登记和全局文件，但不出示写入操作；本地默认策略仍可检查', () => {
   for (const global of [true, false]) for (const remote of [true, false]) {
     const { view, preview } = fileCase()

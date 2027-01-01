@@ -3,6 +3,7 @@ import test from 'node:test'
 import { applyGroups, beginGroups, fetchBatch, invalidateProjects, projectIndex, visibleGroups } from '../ui/navigation.js'
 import { findProjects, searchScope } from '../ui/find.js'
 import { projectGroups, targetIssue, updateFileStatus } from '../ui/model.js'
+import { bindFileRead, readRecovery, targetsDoc } from '../ui/read-retry.js'
 
 // Three registrations and the session all reach the same Git root. Their
 // selectors and access checks are independent, including on Windows.
@@ -32,6 +33,36 @@ test('项目索引在排入界面更新前检查，重复或缺损的列表不�
   assert.equal(first.invalidated, undefined)
   assert.equal(last.path, '')
   assert.equal(last.pending, true)
+})
+
+test('索引一度无法定位的项目可以自动恢复，但不能接收索引之前发出的旧读取', () => {
+  const b = row('b', 4), value = b.files[0], batch = { workspaceIds: ['b'] }
+  const fresh = { files: [{ ...file, status: 'exists', size: 9 }], workspaces: [], indexPending: true }
+  const read = bindFileRead(value, fresh)
+  const indexed = { ...fresh, indexPending: false, workspaces: projectIndex([{ workspaceId: 'b', path: '' }], 7) }
+  assert.throws(() => read(value, indexed), { code: 'workspaceChanged' })
+  const denied = { ...value, status: 'unavailable', size: undefined, reason: 'IO_ERROR' }
+  const ready = applyGroups(beginGroups(indexed, batch), [{ ...b, files: [denied] }], batch)
+  assert.equal(ready.workspaces[0].path, b.path)
+  assert.throws(() => read(value, ready), { code: 'workspaceChanged' })
+  assert.equal(ready.files[0].size, 9)
+  assert.doesNotThrow(() => bindFileRead(denied, ready)(value, ready))
+  assert.equal(updateFileStatus(ready, value).workspaces[0].files[0].size, 4)
+})
+
+test('搜索重试失败仍可识别原告警；项目检查中只等待，不改为其他同路径入口', () => {
+  const b = row('b', 4), { id, workspaceId, path, name } = b.files[0]
+  const hit = { id, workspaceId, path, name, line: 2, column: 3, version: '1' }
+  const error = { file: hit, code: 'IO_ERROR', search: { query: 'x', caseSensitive: true } }
+  const listing = { files: [file], workspaces: [b] }
+  const active = readRecovery(null, listing, null, error)
+  const waiting = readRecovery(null, beginGroups(listing, retry('b')), null, error)
+  assert.equal(active.action, 'retryOpen')
+  assert.equal(waiting.scope, 'wait')
+  assert.equal(active.retry.search, error.search)
+  assert.ok(targetsDoc(waiting, active.file))
+  assert.ok(!targetsDoc(waiting, { ...hit, workspaceId: 'a' }))
+  assert.ok(!targetsDoc(waiting, { ...hit, scope: 'global' }))
 })
 
 test('只拒绝有问题的批次成员，重复 ID、错属或非法大小均不能传播到共享路径', () => {

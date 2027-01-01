@@ -9,7 +9,7 @@ export function reviewStamp({ doc, listing, sessionId, latest }, shelf) {
   const { entry, group } = doc.file ? targetEntry(doc.file, listing) : {}
   return { doc, sessionId, latest, merge: shelf.paused(doc)?.state, entry,
     context: doc.file ? listing.projectIssue : listing.revision,
-    scope: group?.scopeKey, generation: group?.scopeGeneration, retry: group?.retryOrder, invalidated: group?.invalidated }
+    directory: group?.path, scope: group?.scopeKey, generation: group?.scopeGeneration, retry: group?.retryOrder, invalidated: group?.invalidated }
 }
 
 export function currentReview(stamp, view, shelf) {

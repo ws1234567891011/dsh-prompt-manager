@@ -1,13 +1,9 @@
 import { exactRules, validRuleSnapshot } from '../lib/shared.js'
 import { matchesStoredFile } from '../lib/format.js'
 import { nonempty, validEntries, validWorkspaceId } from './project-state.js'
+export { matchesEntry, sameEntry } from './project-state.js'
 
 export const ruleSnapshot = ({ revision, rules }) => ({ revision, rules })
-export const sameEntry = (a, b) => a.id === b.id && a.path === b.path && a.workspaceId === b.workspaceId && a.scope === b.scope
-// Search hits may omit the directory. Metadata supplied by the original
-// selector must still agree with the full record before changing editors.
-export const matchesEntry = (entry, file) => sameEntry(entry, file) &&
-  (entry.name === undefined || entry.name === file.name) && (entry.directory === undefined || entry.directory === file.directory)
 export const sameVersion = (a, b) => a.version === b.version && a.text === b.text && a.status === b.status &&
   a.size === b.size && ['bom', 'eol', 'mixed', 'finalNewline'].every(key => a.format?.[key] === b.format?.[key])
 

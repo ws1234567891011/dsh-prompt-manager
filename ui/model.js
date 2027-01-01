@@ -2,7 +2,7 @@ import { diffArrays } from 'diff'
 import { matchesStoredFile } from '../lib/format.js'
 export { matchesStoredFile } from '../lib/format.js'
 import { assemble, exactRules, sameRules } from '../lib/shared.js'
-import { pathKey } from './project-state.js'
+import { matchesEntry, pathKey } from './project-state.js'
 export { pathKey, updateFileStatus } from './project-state.js'
 
 export function mainSession(state) {
@@ -80,7 +80,7 @@ export function targetIssue(doc, listing, sessionId) {
     if (group?.pending || (!group && listing?.indexPending)) return 'loading'
     if (group?.scopeUnavailable || group?.projectIssue || !entry || entry.status === 'unavailable') return 'workspaceChanged'
   }
-  if (!entry || entry.workspaceId !== file.workspaceId || entry.path !== file.path || entry.scope !== file.scope ||
+  if (!entry || !matchesEntry(file, entry) ||
       !['exists', 'missing'].includes(entry.status) || (local && (!sessionId || listing.projectIssue))) return 'INVALID_FILE'
   return null
 }

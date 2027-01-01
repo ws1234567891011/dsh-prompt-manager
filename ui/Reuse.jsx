@@ -91,7 +91,7 @@ export function Reuse(props) {
   return <ReuseEditor key={key} {...props}/>
 }
 
-function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, conflict }) {
+function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, conflict, issue: panelIssue, inEditor }) {
   const [reader] = useState(createReuseReader)
   const [groupKey, setGroupKey] = useState('')
   const groups = useMemo(() => reuseGroups(listing, sessionId, groupKey), [listing, sessionId, groupKey])
@@ -113,10 +113,11 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
   const canReplace = ready && plan.replace != null
 
   useLayoutEffect(() => {
-    // A panel request supersedes in-flight reads, not an already completed undo point.
+    // Opening the list cancels pending actions just like a panel request, but
+    // neither should erase the last completed change or its undo point.
     setPending(false); setQuestion(false)
     return () => reader.cancel()
-  }, [reader, doc, busy])
+  }, [reader, doc, busy, inEditor])
   const selectedKey = sourceKey(selected)
   useLayoutEffect(() => {
     if (!id || (!invalid && selectedKey === sourceKey(source ?? selected))) return
@@ -181,7 +182,7 @@ function ReuseEditor({ doc, listing, t, sessionId, call, update, onClose, busy, 
     {selected && <bdi dir="ltr">{selected.path}</bdi>}
     {status && <p role="status" className={status === 'registryError' ? 'dpm-red' : 'dpm-hint'}>{t(status)}</p>}
     {pending && <div role="status" className="dpm-loading"><progress aria-label={t('loading')}/>{t('loading')}</div>}
-    {(invalid || error) && <div className="dpm-message error" role="alert">{t(invalid || error)}</div>}
+    {!panelIssue && !conflict && (invalid || error) && <div className="dpm-message error" role="alert">{t(invalid || error)}</div>}
     {!invalid && !source && !pending && selected && <div className="dpm-line">
       <Button onClick={() => read(id)}>{t('reuseReload')}</Button>
     </div>}

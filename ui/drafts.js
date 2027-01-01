@@ -1,7 +1,9 @@
 import { exactRules, validRuleSnapshot } from '../lib/shared.js'
 import { changed, fileDoc, fileEndpoint, fileTarget, pathKey, rulesDoc } from './model.js'
-import { validWorkspaceId } from './project-state.js'
+import { portableEntry } from './project-state.js'
 import { matchesEntry, ruleSnapshot, sameEntry, sameVersion, validFileSnapshot } from './snapshots.js'
+import { fileSelector } from './read-retry.js'
+export { canResumeEntry } from './read-retry.js'
 
 export const MAX_DRAFTS = 8
 export const draftKey = doc => doc.kind === 'rules' ? 'rules' : pathKey(doc.file.path)
@@ -45,9 +47,7 @@ export function listingTarget(shelf, listing, active = shelf.last()) {
 // its undo point, never while deciding whether a refresh can keep that point.
 export function forReuse(doc, sessionId) {
   if (doc?.kind !== 'file' || sessionId === undefined || doc.sessionId === sessionId) return doc
-  const { file } = doc
-  const shared = file.scope === 'global' || (file.scope === 'project' && validWorkspaceId(file.workspaceId))
-  return shared ? { ...doc, sessionId } : doc
+  return portableEntry(doc.file) ? { ...doc, sessionId } : doc
 }
 
 // Undo is bound to the exact object in the reuse editor. A metadata refresh
@@ -57,18 +57,10 @@ export function keepReuse(mode, doc, next) {
     doc.sessionId === next.sessionId && sameEntry(doc.file, next.file) && sameDraft(doc, next)
 }
 
-// An unsuccessful refresh leaves the old editor open, not a fresh copy.
-export function canResumeEntry(doc, file, requestError) {
-  if (!doc?.file || !sameEntry(doc.file, file) || doc.file.status !== file.status) return false
-  const failed = requestError?.file
-  return !failed || failed.id !== file.id || failed.path !== file.path || failed.workspaceId !== file.workspaceId
-}
-
 // Opening another file is transactional. Read and verify its entry before
 // switching editors; a read failure is never a conflict on the old draft.
 export async function openEntry(shelf, file, sessionId, call) {
-  // Project search hits carry selectors, not a full library entry.
-  const entry = file.workspaceId && !file.scope ? { ...file, scope: 'project' } : file
+  const entry = fileSelector(file)
   const value = await readComparison({ kind: 'file', file: entry, sessionId }, sessionId, call)
   const draft = shelf.get({ file: value })
   if (draft && draft.file.version === value.version && !sameVersion(draft.file, value)) throw { code: 'SNAPSHOT_INVALID' }

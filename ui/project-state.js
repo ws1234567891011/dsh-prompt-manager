@@ -4,19 +4,26 @@ export const pathKey = path => /^[a-z]:[\\/]/i.test(path) ? path.replaceAll('\\'
 
 export const nonempty = value => typeof value === 'string' && value.length > 0 && !value.includes('\0')
 export const validWorkspaceId = id => nonempty(id) && id.length <= 512
+export const portableEntry = file => file.scope === 'global' || (file.scope === 'project' && validWorkspaceId(file.workspaceId))
+export const sameEntry = (a, b) => a.id === b.id && a.path === b.path && a.workspaceId === b.workspaceId && a.scope === b.scope
+// A search result can omit the directory, but any supplied metadata must agree.
+export const matchesEntry = (entry, file) => sameEntry(entry, file) &&
+  (entry.name === undefined || entry.name === file.name) && (entry.directory === undefined || entry.directory === file.directory)
 const validInfo = row => validWorkspaceId(row?.workspaceId) &&
   (row.title == null || typeof row.title === 'string') && (row.path === '' || nonempty(row.path)) &&
   (row.scopeKey == null || nonempty(row.scopeKey))
 
 // An incomplete index must not look like a deliberate removal of a selection.
-// Validate before queuing the React updater, where populate's catch cannot run.
 export function projectIndex(rows, scopeGeneration) {
   if (!Array.isArray(rows)) throw { code: 'registryError' }
   const index = new Map()
   for (const row of rows) {
     if (!validInfo(row) || index.has(row.workspaceId)) throw { code: 'registryError' }
     const { workspaceId, title, path, scopeKey } = row
-    index.set(workspaceId, { workspaceId, title, path, scopeKey, scopeGeneration, files: [], pending: true })
+    // A later batch may recover this folder. Keep the interruption visible to
+    // reads started before the index, without blocking the first probe.
+    index.set(workspaceId, { workspaceId, title, path, scopeKey, scopeGeneration, files: [], pending: true,
+      ...(!path && { invalidated: {} }) })
   }
   return [...index.values()]
 }
@@ -49,7 +56,9 @@ export function beginGroups(listing, request) {
   const order = (listing.projectOrder ?? 0) + 1
   const probe = { request, order }
   const workspaces = listing.workspaces.map(item => {
-    if (!ids.has(item.workspaceId) || item.scopeChanged || (item.scopeUnavailable && !request.retry)) return item
+    // A queued automatic batch was planned before any manual recovery. Do not
+    // revoke a fresh review by probing the recovered project a second time.
+    if (!ids.has(item.workspaceId) || item.scopeChanged || (!request.retry && (item.scopeUnavailable || item.retryOrder != null))) return item
     return { ...item, pending: true, probe, ...(request.retry && { retryOrder: order }) }
   })
   return { ...listing, projectOrder: order, workspaces }
@@ -104,8 +113,16 @@ export function applyGroups(listing, rows, request) {
     const moved = (item.path && row.path && item.path !== row.path) || (item.scopeKey && row.scopeKey && item.scopeKey !== row.scopeKey)
     if (moved || row.projectIssue || !row.path || (item.scopeUnavailable && item.scopeKey && !row.scopeKey) ||
         !nonempty(row.projectRoot) || !validEntries(row.files, item.workspaceId)) return failed(item, moved)
-    observed.push(...row.files)
-    const { workspaceId, title, path, projectRoot, files } = row
+    const { workspaceId, title, path, projectRoot } = row
+    // A file read can finish before its directory probe. Restore only that
+    // exact selector, and only in an otherwise well-formed, authorised group.
+    const confirmed = item.probe.confirmed
+    const files = !confirmed ? row.files : row.files.map(file => {
+      if (file.status !== 'unavailable' || !confirmed.has(file.id) || !matchesEntry(file, confirmed.get(file.id))) return file
+      const newer = listing.recent?.get(pathKey(file.path))
+      return newer?.order > order ? withStatus(file, newer) : file
+    })
+    observed.push(...files)
     return { workspaceId, title, path, projectRoot, files, pending: false, scopeKey: row.scopeKey ?? item.scopeKey, scopeGeneration: item.scopeGeneration,
       invalidated: item.invalidated, retryOrder: item.retryOrder }
   })
@@ -115,12 +132,18 @@ export function applyGroups(listing, rows, request) {
 // Reads and saves are authoritative when confirmed. Probes are ordered by
 // dispatch, so a later probe can correct a previous save, never vice versa.
 export function updateFileStatus(listing, value) {
-  if (!listing || value.status === 'unavailable') return listing
+  if (!listing || (value.status !== 'exists' && value.status !== 'missing')) return listing
   const order = (listing.projectOrder ?? 0) + 1
-  return synchronize({ ...listing, projectOrder: order }, [value], order)
+  return synchronize({ ...listing, projectOrder: order }, [value], order, value)
 }
 
-function synchronize(listing, observed, order) {
+function withStatus(file, { status, size }) {
+  const next = { ...file, status, size }
+  delete next.reason
+  return next
+}
+
+function synchronize(listing, observed, order, confirmed) {
   const updates = new Map()
   for (const { path, status, size } of observed) {
     if (status !== 'exists' && status !== 'missing') continue
@@ -134,16 +157,23 @@ function synchronize(listing, observed, order) {
     if (!files?.length || !updates.size) return files
     let next
     for (const [i, file] of files.entries()) {
-      if (file.status === 'unavailable') continue
+      if (file.status === 'unavailable' && (!confirmed || !matchesEntry(file, confirmed))) continue
       const value = updates.get(pathKey(file.path))
       if (!value || (file.status === value.status && file.size === value.size)) continue
       next ??= files.slice()
-      next[i] = { ...file, status: value.status, size: value.size }
+      next[i] = withStatus(file, value)
     }
     return next ?? files
   }
   const workspaces = listing.workspaces.map(item => {
     const files = sync(item.files)
+    if (item.probe && confirmed?.scope === 'project' && confirmed.workspaceId === item.workspaceId) {
+      // Never put a version, body or format in the directory. Keep the proof
+      // local to this member and let the next probe supersede it completely.
+      const { id, path, scope, workspaceId, name, directory } = confirmed
+      const entries = new Map(item.probe.confirmed).set(id, { id, path, scope, workspaceId, name, directory })
+      return { ...item, files, probe: { ...item.probe, confirmed: entries } }
+    }
     return files === item.files ? item : { ...item, files }
   })
   return { ...listing, recent, files: sync(listing.files), workspaces }

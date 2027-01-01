@@ -6,7 +6,8 @@ import { dictionary } from './i18n.js'
 import { commitDraft, singleFlight } from './save.js'
 import { reviewProposal } from './proposals.js'
 import { checkedListing } from './snapshots.js'
-import { canResumeEntry, createDrafts, forReuse, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
+import { createDrafts, forReuse, guardDrafts, keepReuse, listingTarget, openEntry, positionKey, readComparison, reloadComparison } from './drafts.js'
+import { bindFileRead, deferredRead, fileReadPlan, readErrors, readRecovery, retryScope, shownReadErrors, targetsDoc, updateSavedStatus } from './read-retry.js'
 import { Merge } from './Merge.jsx'
 import { mergeDecision } from './merge.js'
 import { applyGroups, beginGroups, fetchBatch, invalidateProjects, projectBatches, projectIndex, sharedBy } from './navigation.js'
@@ -20,6 +21,8 @@ import pagingStyle from './paging.css'
 
 const ID = 'ws-dsh-prompt-manager'
 const conflictCodes = ['STALE_RULES', 'STALE_VERSION']
+const mergeTargets = ['.dpm-merge-item[data-unresolved] textarea', '.dpm-merge-item[data-unresolved]',
+  '.dpm-merge-preview', '.dpm-merge .dpm-whitespace']
 const errorCode = error => Object.hasOwn(dictionary.en, error?.code) ? error.code : 'INTERNAL'
 
 function Confirm({ question, close, t }) {
@@ -34,15 +37,39 @@ function Confirm({ question, close, t }) {
   </dialog>
 }
 
+function ReadNotice({ t, recovery, retry, id }) {
+  const { scope, project, file, action, reason, label, retry: plan } = recovery
+  const origin = project || t(file.scope === 'global' ? 'global' : 'sessionEntry')
+  if (scope === 'wait') return <div role="status" className="dpm-loading dpm-wait">
+    <progress aria-label={t('waitingProject')}/><span>{t('waitingProject')} <bdi>{origin}</bdi> · <bdi dir="ltr">{file.path}</bdi></span>
+  </div>
+  return <div className="dpm-message error dpm-retry" role="alert" aria-atomic="true">
+    <span id={id}>{t(label)} <bdi>{origin}</bdi> · <bdi dir="ltr">{file.path}</bdi>
+      {plan.search && <> · {t('findPosition', { line: file.line, column: file.column })}</>}<br/>{t(errorCode({ code: reason }))}</span>
+    <Button aria-describedby={id} onClick={event => retry(recovery, event.currentTarget)}>{t(action)}</Button>
+  </div>
+}
+
 function Page({ t, useSessions, call, memory }) {
   const sessionId = useSessions(mainSession)
-  const [listing, setListing] = useState(null)
+  const [listing, renderListing] = useState(null)
+  // Concurrent RPCs may settle in one React batch. Validate against all the
+  // directory changes received so far, not just the most recent paint.
+  const directory = useRef(null)
+  function setListing(update) {
+    const next = typeof update === 'function' ? update(directory.current) : update
+    directory.current = next
+    renderListing(next)
+  }
   const [doc, setDoc] = useState(null)
   const [mode, setMode] = useState('edit')
   const [inEditor, setInEditor] = useState(false)
   const [busy, setBusy] = useState('loading')
   const [error, setError] = useState(null)
-  const [requestError, setRequestError] = useState(null)
+  const [{ active: readError, request: requestError, operation }, setFailures] = useState({})
+  function setRequestError(request, owner = doc) {
+    setFailures(previous => readErrors(owner, previous, request))
+  }
   const [notice, setNotice] = useState(null)
   const [latest, setLatest] = useState(null)
   const [question, setQuestion] = useState(null)
@@ -53,6 +80,7 @@ function Page({ t, useSessions, call, memory }) {
   const returning = useRef(false)
   const returnToText = useRef(false)
   const reviewFocus = useRef(null)
+  const retryFocus = useRef(null)
   const [validation, setValidation] = useState(null)
   const jump = useRef(null)
   const [currentHit, setCurrentHit] = useState(null)
@@ -60,6 +88,8 @@ function Page({ t, useSessions, call, memory }) {
   const dirty = changed(doc)
   const isRule = doc?.kind === 'rules'
   const issue = targetIssue(doc, listing, sessionId)
+  const failedRead = readRecovery(doc, listing, null, requestError)
+  const currentRead = issue !== 'sessionChanged' && readRecovery(doc, listing, issue, readError)
   const remoteFile = doc?.file && listing?.projectIssue === 'remote'
   const invalid = validation?.doc === doc && validation?.code === error ? validation?.field : null
   const externalChange = dirty && !issue && !latest && entryConflict(doc, listing)
@@ -67,6 +97,9 @@ function Page({ t, useSessions, call, memory }) {
   const enabled = isRule && doc.rules.filter(rule => rule.enabled).length
   const view = { doc, listing, sessionId, latest, checked, mode, busy, conflict }
   const live = useRef(null)
+  // Keep the committed editor, but include any revocation that arrived since
+  // the last paint, even if React batches it with a successful comparison.
+  const currentView = () => live.current && { ...live.current, listing: directory.current }
   // Callbacks retained by a dialog or RPC must examine the last committed
   // editor, not the render that started the request or a speculative render.
   useLayoutEffect(() => {
@@ -101,17 +134,20 @@ function Page({ t, useSessions, call, memory }) {
   }, [cursor, mode, inEditor, shelf, doc?.editing])
 
   useLayoutEffect(() => {
-    if (!busy && inEditor && invalid && mode === 'edit') focusFirst(editor.current, [`#dpm-${invalid}`])
+    if (!busy && !retryFocus.current && inEditor && invalid && mode === 'edit') focusFirst(editor.current, [`#dpm-${invalid}`])
   }, [validation, invalid, busy, inEditor, mode])
 
   useLayoutEffect(() => {
     if (!reviewFocus.current || busy) return
     const target = reviewFocus.current
     reviewFocus.current = null
-    if (target === doc && inEditor && mode === 'diff') {
-      focusFirst(editor.current, ['.dpm-rule-pages select', '.dpm-rule-diffs h3', '.dpm-diff-tools button', '.dpm-tabs [aria-pressed=true]'])
-    }
-  }, [doc, busy, inEditor, mode])
+    if (target !== doc || !inEditor) return
+    if (latest) focusFirst(editor.current, mergeTargets)
+    else if (mode === 'edit') focusFirst(editor.current?.closest('.dpm-root'),
+      ['#dpm-error button', '#dpm-text', '.dpm-empty button', '.dpm-tabs [aria-pressed=true]'])
+    else if (mode === 'diff') focusFirst(editor.current,
+      ['.dpm-rule-pages select', '.dpm-rule-diffs h3', '.dpm-diff-tools button', '.dpm-tabs [aria-pressed=true]'])
+  }, [doc, busy, inEditor, mode, latest])
 
   useLayoutEffect(() => {
     if (!jump.current || busy) return
@@ -152,12 +188,13 @@ function Page({ t, useSessions, call, memory }) {
     }
   }
 
-  function show(next, tab = 'edit', focus = true) {
+  function show(next, tab = 'edit', focus = true, transition) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
     if (!next.file || next.file.id !== currentHit?.id) setCurrentHit(null)
     const paused = shelf.paused(next)
     setDoc(next); setMode(paused ? 'diff' : tab); setInEditor(focus); setChecked(null); setValidation(null)
-    setLatest(paused?.latest ?? null); setError(null); setRequestError(null); setNotice(null)
+    setLatest(paused?.latest ?? null); setError(null); setNotice(null)
+    setFailures(previous => shownReadErrors(doc, next, previous, transition))
     return true
   }
 
@@ -183,15 +220,16 @@ function Page({ t, useSessions, call, memory }) {
     }
   }
   function retryProject(id) {
+    if (issue && doc?.file?.workspaceId === id) setFailures(previous => ({ ...previous, active: deferredRead(doc, previous.active) }))
     return probeProjects([id], registry.current, true)
   }
   function load(active = shelf.last(), focus = !!active) {
     return run(() => call('list', { sessionId }), result => {
-      const data = checkedListing(result, listing)
+      const data = checkedListing(result, directory.current)
       const next = listingTarget(shelf, data, active)
       setListing({ ...data, workspaces: [], indexPending: true })
       void populate(data, next.file?.workspaceId)
-      show(next, keepReuse(mode, doc, next) ? 'reuse' : 'edit', focus)
+      show(next, keepReuse(mode, doc, next) ? 'reuse' : 'edit', focus, { reset: true })
       if (!next.file) setError(shelf.issue(next, data))
       else if (next.file.workspaceId || !targetIssue(next, data, sessionId)) {
         if (changed(next)) verifyFile(next)
@@ -202,8 +240,8 @@ function Page({ t, useSessions, call, memory }) {
 
   useLayoutEffect(() => {
     setQuestion(null); setListing(null); setDoc(null); returning.current = false
-    setCurrentHit(null); jump.current = null
-    setChecked(null); setLatest(null); setError(null); setRequestError(null); setNotice(null)
+    setCurrentHit(null); jump.current = null; retryFocus.current = null
+    setChecked(null); setLatest(null); setError(null); setFailures({}); setNotice(null)
     if (sessionId === undefined) setBusy('switchingSession')
     else void load()
     return () => { sequence.current++; registry.current++ }
@@ -214,7 +252,8 @@ function Page({ t, useSessions, call, memory }) {
   }
   function update(next) {
     if (!shelf.track(next)) { setError('DRAFT_LIMIT'); return false }
-    setDoc(next); setChecked(null); setLatest(null); setNotice(null); setValidation(null); setRequestError(null)
+    setDoc(next); setChecked(null); setLatest(null); setNotice(null); setValidation(null)
+    setRequestError(null, next)
     if (!conflict) setError(null)
     return true
   }
@@ -251,30 +290,47 @@ function Page({ t, useSessions, call, memory }) {
   function resume(draft) {
     if (draft.kind === 'rules') return select(draft.selected)
     setCurrentHit(null)
-    show(draft)
-    if (draft.file.workspaceId || !targetIssue(draft, listing, sessionId)) verifyFile(draft)
+    if (draft !== doc && !show(draft)) return
+    setInEditor(true)
+    if (targetIssue(draft, directory.current, sessionId) === 'sessionChanged') return
+    if (retryScope(draft.file, directory.current) === 'file') return verifyFile(draft)
+    // A directory response alone is not a read, even if the sizes match.
+    setFailures(previous => ({ ...previous, active: deferredRead(draft, previous.active) }))
   }
   function verifyFile(draft) {
-    run(() => readComparison(draft, sessionId, call), value => {
+    const validate = bindFileRead(draft.file, directory.current)
+    return run(() => readComparison(draft, sessionId, call), value => {
+      validate(value, directory.current)
       setListing(current => updateFileStatus(current, value))
+      setFailures(previous => readErrors(draft, previous, null, value))
       setError(shelf.issue(draft, value))
-    })
+    }, 'loading', code => setRequestError({ file: draft.file, verify: true, code }, draft))
+  }
+  function readFile(plan, focus) {
+    if (plan.action === 'open') return openFile(plan.file, plan.search)
+    if (focus) setInEditor(true)
+    if (plan.action === 'verify') return verifyFile(plan.doc)
+    if (plan.action === 'refresh') return openFile(plan.file, null, focus, true)
+    setCurrentHit(null); setChecked(null); setRequestError(null)
+    if (!latest && mode !== 'reuse') setMode('edit')
   }
   function selectFile(file, search) {
-    if (file.status === 'unavailable') {
-      setChecked(null); setNotice(null); setRequestError({ file, code: file.reason || 'IO_ERROR' }); return
+    const plan = fileReadPlan(doc, file, readError, search)
+    if (file.status === 'unavailable' && !targetsDoc(doc, file) && !targetsDoc({ file }, failedRead?.file)) {
+      setChecked(null); setNotice(null); setRequestError({ file, code: errorCode({ code: file.reason || 'IO_ERROR' }) }); return
     }
-    if (!search && canResumeEntry(doc, file, requestError)) {
-      setCurrentHit(null); setChecked(null); setMode('edit'); setInEditor(true); return
-    }
-    openFile(file, search, true, !!requestError?.refresh && requestError.file?.id === file.id)
+    return readFile(plan, true)
   }
   function openFile(file, search, focus = true, refresh = false) {
-    setChecked(null)
-    return run(() => openEntry(shelf, file, sessionId, call), ({ value, next, issue: stale }) => {
+    const validate = bindFileRead(file, directory.current)
+    const selector = search && targetsDoc(doc, file) ? doc.file : file
+    return run(() => openEntry(shelf, selector, sessionId, call), ({ value, next, issue: stale }) => {
+      validate(value, directory.current)
       setListing(current => updateFileStatus(current, value))
-      if (refresh && !stale && keepReuse(mode, doc, next) && !shelf.get(next)) return
-      if (!show(next, 'edit', focus)) return
+      if (refresh && !stale && keepReuse(mode, doc, next) && !shelf.get(next)) {
+        setFailures(previous => readErrors(doc, previous, null, value)); return
+      }
+      if (!show(next, 'edit', focus, { accepted: value })) return
       setCurrentHit(search ? file : null)
       if (stale) setError(stale)
       if (!search) return
@@ -289,13 +345,35 @@ function Page({ t, useSessions, call, memory }) {
       }
       jump.current = { target: next, ...pos }
       if (moved) setNotice('hitMoved')
-    }, 'loading', code => setRequestError({ file, search, code, refresh }))
+    }, 'loading', code => setRequestError({ file, search, code, refresh }, live.current?.doc))
   }
+  function retryRead(recovery, trigger) {
+    if (busy) return
+    const { file, scope, retry } = recovery
+    if (trigger === document.activeElement) retryFocus.current = { trigger, file }
+    if (scope === 'project') return retryProject(file.workspaceId)
+    if (scope === 'refresh') return load(doc, inEditor)
+    return readFile(retry, inEditor)
+  }
+  useLayoutEffect(() => {
+    const pending = retryFocus.current
+    if (!pending || busy) return
+    const { file, trigger } = pending
+    const target = [failedRead, currentRead].find(item => item && targetsDoc({ file: item.file }, file))
+    if (target?.scope === 'wait') return
+    retryFocus.current = null
+    if (document.activeElement !== document.body && document.activeElement !== trigger) return
+    const root = editor.current?.closest('.dpm-root')
+    const actions = target ? [`[aria-describedby="${target === failedRead ? 'dpm-failed' : 'dpm-current'}"]`] : []
+    focusFirst(root, [...actions, '#dpm-error button', ...mergeTargets,
+      '.dpm-reuse-pick select', '.dpm-reuse button', '#dpm-text', '.dpm-empty button', '.dpm-tabs [aria-pressed=true]',
+      ...listTargets(doc?.kind), '.dpm-head button:not(.back)'])
+  })
   function discard() {
     confirm(t('discardQ'), t('discard'), () => {
       // Explicitly discarding this revision must not depend on being able to read it.
       if (!shelf.forget(doc)) return
-      show(shelf.entries.get('rules') ?? rulesDoc(listing), 'edit', false)
+      show(shelf.entries.get('rules') ?? rulesDoc(listing), 'edit', false, { reset: true })
       if (isRule || issue || error === 'INVALID_FILE') return load(null)
       openFile(doc.file)
     })
@@ -309,12 +387,18 @@ function Page({ t, useSessions, call, memory }) {
     if (problem) {
       const next = isRule ? problemDraft(doc, problem) : doc
       if (!next) { setError(problem.code); return }
-      if (!show(next)) return
+      if (isRule) {
+        if (!show(next)) return
+      } else {
+        // Local validation has not read the file or verified its version.
+        setChecked(null); setNotice(null); setMode('edit'); setInEditor(true)
+      }
       setValidation({ ...problem, doc: next }); setError(problem.code); return
     }
     // Never authorize a save from a different draft, including after a stale comparison.
     run(() => call(isRule ? 'previewRules' : fileEndpoint('preview', doc.file), payload(doc, sessionId)), preview => {
-      const next = acceptPreview(stamp, live.current, shelf, preview)
+      const next = acceptPreview(stamp, currentView(), shelf, preview)
+      setFailures(previous => readErrors(next.doc, previous, null, next.doc.file))
       reviewFocus.current = next.doc
       setDoc(next.doc); setChecked(next.checked)
       setLatest(null); setMode('diff'); setInEditor(true)
@@ -324,11 +408,13 @@ function Page({ t, useSessions, call, memory }) {
     const stamp = reviewStamp(view, shelf)
     if (!stamp) { setRequestError({ code: 'reviewExpired' }); return }
     run(() => readComparison(doc, sessionId, call), value => {
-      if (!currentReview(stamp, live.current, shelf)) throw { code: 'reviewExpired' }
+      if (!currentReview(stamp, currentView(), shelf)) throw { code: 'reviewExpired' }
       setError(null); setValidation(null)
+      setFailures(previous => readErrors(doc, previous, null, isRule ? undefined : value))
+      reviewFocus.current = doc
       setLatest(value); setMode('diff'); setChecked(null); setInEditor(true)
       setListing(current => isRule ? { ...current, ...value } : updateFileStatus(current, value))
-    }, 'loading', code => setRequestError({ code }))
+    }, 'loading', code => setRequestError({ code, label: 'compareFailed' }))
   }
   const blockAdopt = !!issue || error === 'mergeAdvanced'
   function acceptLatest(merged) {
@@ -337,7 +423,8 @@ function Page({ t, useSessions, call, memory }) {
     if (decision && !decision.question) {
       // Keep the compared version as the baseline. The next review must still
       // check it against the host, even after a previous read failed.
-      shelf.finish(doc); show(merged)
+      shelf.finish(doc)
+      if (show(merged)) reviewFocus.current = merged
       if (error === 'mergeAdvanced') setError(isRule ? 'STALE_RULES' : 'STALE_VERSION')
       return
     }
@@ -345,13 +432,13 @@ function Page({ t, useSessions, call, memory }) {
     const stamp = reviewStamp(view, shelf)
     if (!stamp) { setError('reviewExpired'); return }
     confirm(t(decision?.question ?? 'mergeReload'), t(decision?.label ?? 'useLatest'), () => {
-      if (!currentReview(stamp, live.current, shelf)) { setError('reviewExpired'); return }
+      if (!currentReview(stamp, currentView(), shelf)) { setError('reviewExpired'); return }
       run(() => reloadComparison(doc, latest, sessionId, call, !!merged), ({ fresh, next }) => {
-        if (!currentReview(stamp, live.current, shelf) || !shelf.forget(doc)) throw { code: 'reviewExpired' }
+        if (!currentReview(stamp, currentView(), shelf) || !shelf.forget(doc)) throw { code: 'reviewExpired' }
         setListing(current => isRule ? { ...current, ...fresh } : updateFileStatus(current, fresh))
-        show(next)
+        if (show(next, 'edit', true, { accepted: next.file })) reviewFocus.current = next
         if (merged) setNotice('mergeAdopted')
-      }, 'loading', code => code === 'mergeAdvanced' ? setError(code) : setRequestError({ code }))
+      }, 'loading', code => code === 'mergeAdvanced' ? setError(code) : setRequestError({ code, label: 'adoptFailed' }))
     }, false, stamp)
   }
   function dismiss(suggestion) {
@@ -367,7 +454,7 @@ function Page({ t, useSessions, call, memory }) {
       if (!recheck) return setQuestion({ message: t('proposalUnchanged', { target }), preview, trigger })
       const accept = () => run(recheck, take => {
         const next = take()
-        if (!show(next, 'diff')) return
+        if (!show(next, 'diff', true, { accepted: next.file })) return
         setListing(current => next.file ? updateFileStatus(current, next.file)
           : { ...current, revision: next.revision, rules: next.base })
       }, 'working', proposalFailure)
@@ -377,7 +464,7 @@ function Page({ t, useSessions, call, memory }) {
     }, 'loading', proposalFailure)
   }
   function save(confirmed = false) {
-    if (!checkedAction(checked, live.current, shelf)) {
+    if (!checkedAction(checked, currentView(), shelf)) {
       if (live.current?.checked === checked) { setChecked(null); setError('reviewExpired') }
       return
     }
@@ -395,7 +482,8 @@ function Page({ t, useSessions, call, memory }) {
       if (isRule) {
         setListing(current => ({ ...current, ...value, suggestion })); show(rulesDoc(value, doc.selected)); setNotice('savedRules')
       } else {
-        setListing(current => ({ ...updateFileStatus(current, value), suggestion })); show(fileDoc(value, sessionId)); setNotice('savedFile')
+        setListing(current => ({ ...updateSavedStatus(current, value, checked), suggestion }))
+        show(fileDoc(value, sessionId), 'edit', true, { accepted: value }); setNotice('savedFile')
       }
       if (verified) setNotice('verifiedSave')
     }, 'saving'), () => { setNotice(null); setError('SAVE_BUSY') })
@@ -411,7 +499,7 @@ function Page({ t, useSessions, call, memory }) {
   }
   const saveLabel = checkedAction(checked, view, shelf)
   const submit = saveLabel ? save : check
-  const message = notice ? t(notice) : saveLabel && inEditor && !busy && !error && !requestError &&
+  const message = notice ? t(notice) : saveLabel && inEditor && !busy && !error && !operation &&
     t('reviewReady', { action: t(saveLabel) })
   const shared = React.useMemo(() => sharedBy(listing, doc?.file), [listing, doc?.file])
   const showProposal = listing?.suggestion && listing.suggestion.token !== doc?.proposal
@@ -427,7 +515,11 @@ function Page({ t, useSessions, call, memory }) {
     {doc.proposal && <div className="dpm-message warn">{t('proposalDraft')}</div>}
   </>
   function cancelMerge() {
-    const cancel = () => { shelf.finish(doc); show(doc); setError(isRule ? 'STALE_RULES' : 'STALE_VERSION') }
+    const cancel = () => {
+      shelf.finish(doc)
+      if (show(doc)) reviewFocus.current = doc
+      setError(isRule ? 'STALE_RULES' : 'STALE_VERSION')
+    }
     if (shelf.paused(doc)) confirm(t('mergeCancelQuestion'), t('mergeDrop'), cancel)
     else cancel()
   }
@@ -439,7 +531,7 @@ function Page({ t, useSessions, call, memory }) {
     <div className="dpm-page">
       <header className="dpm-line dpm-head" data-window-drag="">
         {inEditor && <Button variant="back" icon="back" disabled={!!busy} onClick={() => {
-          if (mode === 'reuse') setMode('edit')
+          // Browsing the list is not a document switch. Keep the reuse undo point.
           returning.current = true; setInEditor(false)
         }}>{t('back')}</Button>}
         <h1>{t('title')}</h1><span className="dpm-flex"/>
@@ -447,17 +539,15 @@ function Page({ t, useSessions, call, memory }) {
         <Button icon="refresh" disabled={!!busy} onClick={() => doc ? load(doc, inEditor) : load()}>{t(listing ? 'refresh' : 'retry')}</Button>
       </header>
       {busy && <div role="status" className="dpm-loading"><progress aria-label={t(busy)}/>{t(busy)}</div>}
-      {requestError && <div role="alert" className="dpm-message error">
-        {requestError.file && <span>{t(requestError.refresh ? 'refreshFailed' : 'openFailed')} <bdi dir="ltr">{requestError.file.path}</bdi></span>}
-        {t(requestError.file && requestError.code === 'STALE_VERSION' ? 'readChanged' : requestError.code)}
-        {requestError.file && <Button disabled={!!busy} onClick={() => openFile(requestError.file, requestError.search,
-          requestError.refresh ? inEditor : true, requestError.refresh)}>{t('retry')}</Button>}
-      </div>}
+      {!busy && failedRead && <ReadNotice t={t} recovery={failedRead} retry={retryRead} id="dpm-failed"/>}
+      {!busy && operation && <div role="alert" className="dpm-message error">
+        {operation.label && t(operation.label)} {t(operation.code)}</div>}
       {(error || externalChange) && <div role="alert" aria-atomic="true" id="dpm-error" className="dpm-message error">{t(error || 'STALE_VERSION')}
         {conflict && !issue && !latest && <Button onClick={compareLatest} disabled={!!busy}>{t('checkLatest')}</Button>}
       </div>}
       {message && <div role="status" className={notice === 'hitGone' ? 'dpm-message warn' : 'dpm-message ok'}>{message}</div>}
-      {issue && <div role="alert" className="dpm-message warn">{t(issue)}</div>}
+      {!busy && currentRead && <ReadNotice t={t} recovery={currentRead} retry={retryRead} id="dpm-current"/>}
+      {issue === 'sessionChanged' && <div role="alert" className="dpm-message warn">{t(issue)}</div>}
       {showProposal && <div className="dpm-message">{t('proposal')}
         <Button onClick={reviewSuggestion} disabled={!!busy}>{t('viewProposal')}</Button>
         <Button disabled={!!busy} onClick={() => run(() => dismiss(listing.suggestion), () => setListing(current => ({ ...current, suggestion: null })), 'loading', proposalFailure)}>{t('dismiss')}</Button>
@@ -479,7 +569,7 @@ function Page({ t, useSessions, call, memory }) {
               <Button disabled={!!issue} onClick={() => acceptLatest()}>{t('useLatest')}</Button>
               <Button onClick={cancelMerge}>{t('mergeCancel')}</Button>
             </Merge>
-            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update, busy, conflict }} onClose={() => {
+            : mode === 'reuse' ? <Reuse {...{ doc, listing, t, sessionId, call, update, busy, conflict, issue, inEditor }} onClose={() => {
               returnToText.current = true; setMode('edit')
             }}/>
             : mode === 'diff' ? <Difference t={t} doc={doc}/>

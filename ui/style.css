@@ -55,6 +55,10 @@
 .dpm-root .dpm-message.warn { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 11%, transparent); }
 .dpm-loading { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
 .dpm-loading progress { flex: 1; height: 4px; accent-color: var(--brand); }
+.dpm-wait { overflow-wrap: anywhere; }
+.dpm-wait progress { min-width: 36px; }
+.dpm-retry > span { flex: 1 1 19rem; min-width: 0; user-select: text; }
+.dpm-retry bdi[dir=ltr] { font-family: var(--mono); }
 .dpm-root .dpm-work {
   display: grid; grid-template-columns: clamp(258px, 30%, 340px) minmax(0,1fr); grid-template-rows: minmax(0,1fr);
   flex: 1; min-inline-size: 0; min-height: 340px; padding: 0;
